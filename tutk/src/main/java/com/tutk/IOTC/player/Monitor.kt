@@ -15,11 +15,10 @@ import android.view.GestureDetector
 import android.view.MotionEvent
 import android.view.SurfaceHolder
 import android.view.SurfaceView
-import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleObserver
-import androidx.lifecycle.OnLifecycleEvent
 import com.tutk.IOTC.AVIOCTRLDEFs
 import com.tutk.IOTC.Camera
+import com.tutk.IOTC.FrameBitmapPool
 import com.tutk.IOTC.Liotc
 import com.tutk.IOTC.camera.VideoQuality
 import com.tutk.IOTC.listener.*
@@ -30,7 +29,6 @@ import com.tutk.io.getAudioCodec
 import com.tutk.io.getVideoQuality
 import com.tutk.io.setVideoQuality
 import com.tutk.utils.PermissionUtil
-import kotlinx.coroutines.*
 import java.io.*
 import kotlin.math.abs
 import kotlin.math.sqrt
@@ -86,14 +84,29 @@ class Monitor @JvmOverloads constructor(
     private val mRectMonitor = Rect()
     private val mMoveRect = Rect()
 
+    @Volatile
     private var mLastFrame: Bitmap? = null
     private var mCamera: Camera? = null
     private var mAvChannel = -1
 
+    /**0x032A（GETAUDIOOUTFORMAT）最大重发次数*/
+    private val AUDIO_CODEC_MAX_RETRY = 10
+
+    /**0x032A 等待 0x032B 的超时时间，也是重发间隔(ms)*/
+    private val AUDIO_CODEC_RETRY_DELAY = 800L
+
+    /**已重发次数，0 表示首发*/
+    private var audioCodecRetryCount = 0
+
+    /**本次是否已收到 0x032B 并启动过视频，用于丢弃重发造成的重复应答*/
+    @Volatile
+    private var isAudioCodecResponded = false
+
+    private val audioCodecRetryHandler by lazy { Handler(Looper.getMainLooper()) }
+    private val audioCodecRetryTask = Runnable { resendAudioCodec() }
+
     private var mCurVideoWidth = 0
     private var mCurVideoHeight = 0
-
-    private var mRenderJob: Job? = null
 
     private val mStartClickPoint = PointF()
 
@@ -134,26 +147,16 @@ class Monitor @JvmOverloads constructor(
     //surface 是否回调了destroy
     private var surfaceIsDestroy = true
 
-    private val OPT_CHANGE_VIDEO_QUALITY = 10
-
     //是否切换了视频分辨率
     private var isChangeVideoQuality = false
 
     private var isRegisterEarphonesReceiver = false
+    private var isRegisterAudioDeviceCallback = false
     private var earPhoneReceiver: EarphonesReceiver? = null
     private lateinit var audioManager: AudioManager
 
     private var isDefaultFull = true
     private var isFirstDefaultFull = false
-
-    private val mHandler = object : Handler(Looper.myLooper()!!) {
-        override fun handleMessage(msg: Message) {
-            super.handleMessage(msg)
-            if (msg.what == OPT_CHANGE_VIDEO_QUALITY) {
-                changeQualityStopDecoderVideo(false)
-            }
-        }
-    }
 
     private fun setDefaultFull(isFull: Boolean) {
         isDefaultFull = isFull
@@ -277,8 +280,9 @@ class Monitor @JvmOverloads constructor(
 
     /**绑定Camera*/
     fun attachCamera(camera: Camera?, avChannel: Int) {
-        mRenderJob?.cancel()
-        mRenderJob = null
+        //换通道前清掉上一个通道残留的重发任务与应答标记
+        cancelAudioCodecRetry()
+        isAudioCodecResponded = false
         mMonitorThread?.stopThread()
         mMonitorThread = null
         mCamera = camera
@@ -307,6 +311,8 @@ class Monitor @JvmOverloads constructor(
 
     /**解绑Camera*/
     fun unAttachCamera() {
+        cancelAudioCodecRetry()
+        isAudioCodecResponded = false
         mAvChannel = -1
         mCamera?.onAudioListener = null
         mCamera?.unregisterSessionChannelCallback(this)
@@ -350,11 +356,52 @@ class Monitor @JvmOverloads constructor(
         mCamera?.registerSessionChannelCallback(this)
         mCamera?.registerIOCallback(this)
         mCamera?.registerFrameCallback(this)
-        mCamera.getAudioCodec(mAvChannel)
+        //发送 0x032A 并启动超时重发，收到 0x032B 后取消
+        audioCodecRetryCount = 0
+        isAudioCodecResponded = false
+        sendAudioCodec()
 
         if (mPlayMode == PlayMode.PLAY_LIVE) {
             getMonitorVideoQuality()
         }
+    }
+
+    /**发送 0x032A（GETAUDIOOUTFORMAT），并安排一次超时重发*/
+    private fun sendAudioCodec() {
+        mCamera.getAudioCodec(mAvChannel)
+        audioCodecRetryHandler.removeCallbacks(audioCodecRetryTask)
+        audioCodecRetryHandler.postDelayed(audioCodecRetryTask, AUDIO_CODEC_RETRY_DELAY)
+    }
+
+    /**超时未收到 0x032B，重发 0x032A，最多重发 [AUDIO_CODEC_MAX_RETRY] 次*/
+    private fun resendAudioCodec() {
+        val camera = mCamera
+        if (camera == null || mAvChannel < 0) {
+            Liotc.d("Monitor", "audio codec retry cancel, camera=$camera avChannel=$mAvChannel")
+            cancelAudioCodecRetry()
+            return
+        }
+        if (audioCodecRetryCount >= AUDIO_CODEC_MAX_RETRY) {
+            Liotc.e(
+                "Monitor",
+                "audio codec no resp after ${AUDIO_CODEC_MAX_RETRY} retry, avChannel=$mAvChannel"
+            )
+            return
+        }
+        audioCodecRetryCount++
+        Liotc.d(
+            "Monitor",
+            "audio codec timeout(${AUDIO_CODEC_RETRY_DELAY}ms), resend 0x032A " +
+                    "${audioCodecRetryCount}/$AUDIO_CODEC_MAX_RETRY avChannel=$mAvChannel"
+        )
+        camera.getAudioCodec(mAvChannel)
+        audioCodecRetryHandler.postDelayed(audioCodecRetryTask, AUDIO_CODEC_RETRY_DELAY)
+    }
+
+    /**收到 0x032B 或解绑时，停止重发*/
+    private fun cancelAudioCodecRetry() {
+        audioCodecRetryCount = 0
+        audioCodecRetryHandler.removeCallbacks(audioCodecRetryTask)
     }
 
     fun stopShow() {
@@ -363,7 +410,7 @@ class Monitor @JvmOverloads constructor(
 
     //切换分辨率的时候，停止解码视频
     private fun changeQualityStopDecoderVideo(changeing: Boolean = false) {
-//        mCamera?.changeQualityStopDecoderVideo(mAvChannel,changeing)
+//        mCamera?.changeQualityStopDecoderVideo(mAvChannel, changeing)
     }
 
     /**监听*/
@@ -435,28 +482,16 @@ class Monitor @JvmOverloads constructor(
 
     fun setMonitorVideoQuality(quality: VideoQuality, stopShow: Boolean = false) {
         if (mCamera?.isSessionConnected() == true) {
-//            if(stopShow){
-//                if (isRecording) {
-//                    stopRecord()
-//                }
-////                stopShow()
-//                changeQualityStopDecoderVideo(true)
-//            }
-//
             if (mCamera?.setVideoQuality(mAvChannel, quality) == true) {
                 changeQualityStopDecoderVideo(true)
             }
-
         }
     }
 
     private fun renderJob(holder: SurfaceHolder) {
         runCatching {
             if (isRunning && mMonitorThread?.isThreadRunning() == true) {
-                Liotc.d(
-                    "Monitor",
-                    "renderJob is Running return [$isRunning],[${mRenderJob?.isActive}]"
-                )
+                Liotc.d("Monitor", "renderJob is Running return [$isRunning]")
                 return
             }
             Liotc.d("Monitor", "surfaceDestroyed 1 renderJob=$canDraw")
@@ -475,7 +510,7 @@ class Monitor @JvmOverloads constructor(
                         if (mCamera == null) break
                         Liotc.d(
                             "Monitor",
-                            "renderJob -----[${mLastZoomTime != null}],[${mLastFrame?.isRecycled == false}],canDraw=$canDraw"
+                            "renderJob -----[mLastFrame=${mLastFrame != null}],[${mLastFrame?.isRecycled == false}],canDraw=$canDraw"
                         )
                         if (!isThreadRunning()) {
                             break
@@ -526,57 +561,6 @@ class Monitor @JvmOverloads constructor(
                 }
             }
             mMonitorThread?.start()
-
-
-//            mRenderJob = GlobalScope.launch(Dispatchers.IO) {
-//                var videoCanvas: Canvas? = null
-//                mPaint.isDither = true
-//                delay(200)
-//                kotlin.runCatching {
-//                    while (isRunning && isActive) {
-//                        ensureActive()
-//                        if (mCamera == null) break
-//                        Liotc.d(
-//                            "Monitor",
-//                            "renderJob -----[${mLastZoomTime != null}],[${mLastFrame?.isRecycled == false}],canDraw=$canDraw"
-//                        )
-//                        if (!canDraw) {
-//                            break
-//                        }
-//                        if (mLastFrame != null && mLastFrame?.isRecycled == false) {
-//                            try {
-//                                if (!canDraw) {
-//                                    break
-//                                }
-//                                videoCanvas = mSurHolder?.lockCanvas()
-//                                videoCanvas?.let { canvas ->
-//                                    canvas.drawColor(Color.BLACK)
-//                                    mLastFrame?.let { bitmap ->
-//                                        Liotc.d("Monitor", "drawBitmap")
-//                                        if(canDraw){
-//                                            canvas.drawBitmap(bitmap, null, mRectCanvas, mPaint)
-//                                        }
-//                                    }
-//                                }
-//                            } catch (e: Exception) {
-//                                e.printStackTrace()
-//                                Liotc.d("Monitor","surfaceDestroyed renderJob error=${e.message}")
-//                            } finally {
-//                                videoCanvas?.let {
-//                                    if (canDraw) {
-//                                        mSurHolder?.unlockCanvasAndPost(it)
-//                                    }
-//                                }
-//                                videoCanvas = null
-//                            }
-//                        }
-//                        delay(33L)
-//                    }
-//                }
-//
-//                Liotc.d("Monitor", "renderJob end")
-//
-//            }
         }.onFailure {
             Liotc.d("Monitor", "renderJob total error = ${it.message}")
         }
@@ -593,18 +577,10 @@ class Monitor @JvmOverloads constructor(
     }
 
     fun onStop() {
-//        mCamera?.unregisterSessionChannelCallback(this)
-//        mCamera?.unregisterFrameCallback(this)
-//        mCamera?.unregisterIOCallback(this)
-
-
-//        isRunning = false
-//        mRenderJob?.cancel()
-//        mRenderJob = null
+        // 生命周期钩子:资源清理统一在 onDestroy 中处理
     }
 
     fun onDestroy() {
-        mHandler.removeMessages(OPT_CHANGE_VIDEO_QUALITY)
         Liotc.d("Monitor", "onDestroy")
         Liotc.d("Monitor", "onStop-------")
         stopShow()
@@ -632,6 +608,33 @@ class Monitor @JvmOverloads constructor(
             mMonitorThread?.join()
         }
         mMonitorThread = null
+        // 归还最后一帧到复用池,避免 Bitmap 内存泄漏
+        FrameBitmapPool.recycle(mLastFrame)
+        mLastFrame = null
+    }
+
+    /**
+     * 替换当前帧并回收旧帧。
+     * 与渲染线程共用同一把锁(mSurHolder),保证"回收旧帧"与"绘制"互斥,避免绘制已回收的 Bitmap。
+     */
+    private fun swapFrame(bmp: Bitmap?) {
+        val holder = mSurHolder
+        if (holder != null) {
+            synchronized(holder) {
+                recycleAndReplaceFrame(bmp)
+            }
+        } else {
+            recycleAndReplaceFrame(bmp)
+        }
+    }
+
+    private fun recycleAndReplaceFrame(bmp: Bitmap?) {
+        val old = mLastFrame
+        mLastFrame = bmp
+        if (old != null && old !== bmp) {
+            // 归还复用池（不要 recycle）：解码线程会直接复用这块像素内存
+            FrameBitmapPool.recycle(old)
+        }
     }
 
 
@@ -910,23 +913,17 @@ class Monitor @JvmOverloads constructor(
         Liotc.d("Monitor", "surfaceDestroyed surfaceChanged")
         renderJob(holder)
         if (!isFirstDefaultFull && isDefaultFull) {
+            isFirstDefaultFull = true
             _setFullScreen()
         }
     }
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
         Liotc.d("Monitor", "surfaceDestroyed 1")
-        this.mSurHolder?.let { surfaceHolder ->
-            synchronized(surfaceHolder) {
-
-            }
-        }
         surfaceIsDestroy = true
         canDraw = false
         isRunning = false
         mMonitorThread?.stopThread()
-
-        mRenderJob?.cancel()
     }
 
     override fun receiveFrameData(camera: Camera?, avChannel: Int, bmp: Bitmap?) {
@@ -945,10 +942,10 @@ class Monitor @JvmOverloads constructor(
             )
 
 
-            if (mRenderJob == null || mRenderJob?.isActive != true || !isRunning) {
+            if (mMonitorThread?.isThreadRunning() != true && !surfaceIsDestroy) {
                 Liotc.d("Monitor", "restart render job")
                 Liotc.d("Monitor", "renderJob--------->receiveFrameData")
-//                renderJob()
+                renderJob(holder)
             }
 
             nScreenWidth = measuredWidth
@@ -963,7 +960,7 @@ class Monitor @JvmOverloads constructor(
             mBitmapWidth = bmp?.width ?: 0
             mBitmapHeight = bmp?.height ?: 0
 
-            mLastFrame = bmp
+            swapFrame(bmp)
 
 
             if ((bmp?.width ?: 0) > 0 && (bmp?.height
@@ -1036,9 +1033,19 @@ class Monitor @JvmOverloads constructor(
     ) {
         when (avIOCtrlMsgType) {
             AVIOCTRLDEFs.IOTYPE_USER_IPCAM_GETAUDIOOUTFORMAT_RESP -> {
-                Liotc.d("Monitor", " Audio Codec resp ")
+                Liotc.d("Monitor", " Audio Codec resp avChannel=$avChannel mAvChannel=$mAvChannel")
+                if (avChannel != mAvChannel) {
+                    Liotc.d("Monitor", "Audio Codec resp ignored, not this channel")
+                    return
+                }
+                if (isAudioCodecResponded) {
+                    //重发产生的重复应答，首个已处理过，直接丢弃
+                    Liotc.d("Monitor", "Audio Codec resp duplicated, ignored")
+                    return
+                }
+                isAudioCodecResponded = true
+                cancelAudioCodecRetry()
                 mCamera?.startShow(context, mAvChannel, withYuv = withYuv)
-//                renderJob()
             }
 
             AVIOCTRLDEFs.IOTYPE_USER_IPCAM_GETSTREAMCTRL_RESP -> {
@@ -1107,20 +1114,24 @@ class Monitor @JvmOverloads constructor(
                         }
                     }
                 }
-//                mHandler.sendEmptyMessageDelayed(OPT_CHANGE_VIDEO_QUALITY,5000)
-//                changeQualityStopDecoderVideo(true)
-//                mCamera?.startShow(context, mAvChannel)
             }
         }
     }
 
 
-    //拍照
-    fun takePhoto() = mLastFrame
+    //拍照：返回副本，内部帧来自复用池，会被后续帧覆盖
+    fun takePhoto(): Bitmap? = snapshotLastFrame()
+
+    /** 在绘制锁内拷出当前帧，避免与解码线程复用像素冲突 */
+    private fun snapshotLastFrame(): Bitmap? {
+        val holder = mSurHolder
+        val frame = if (holder != null) synchronized(holder) { mLastFrame } else mLastFrame
+        return frame?.takeIf { !it.isRecycled }?.copy(Bitmap.Config.ARGB_8888, false)
+    }
 
     //拍照并保存到文件
     fun takePhoto(path: String, name: String): File? {
-        val bitmap = mLastFrame ?: return null
+        val bitmap = snapshotLastFrame() ?: return null
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
             //读写权限
             if (PermissionUtil.permissionIsGranted(
@@ -1139,11 +1150,9 @@ class Monitor @JvmOverloads constructor(
                     put(MediaStore.Images.Media.MIME_TYPE, "image/*")
                 }
                 contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
-                    ?.let { uri ->
-                        context.sendBroadcast(Intent(Intent.ACTION_MEDIA_SCANNER_SCAN_FILE).apply {
-                            data = uri
-                        })
-                    }
+                context.sendBroadcast(Intent(Intent.ACTION_MEDIA_SCANNER_SCAN_FILE).apply {
+                    data = Uri.fromFile(file)
+                })
                 return file
             } else {
                 throw SecurityException("requires Manifest.permission.READ_EXTERNAL_STORAGE and Manifest.permission.WRITE_EXTERNAL_STORAGE")
@@ -1167,12 +1176,10 @@ class Monitor @JvmOverloads constructor(
                         BufferedInputStream(fis).use { bis ->
                             contentResolver.openOutputStream(uri)?.use { os ->
                                 BufferedOutputStream(os).use { bos ->
-
-//                                    val buffer = ByteArray(1024)
+                                    val buffer = ByteArray(1024 * 8)
                                     var length: Int
-                                    while (bis.read().also { length = it } != -1) {
-                                        bos.write(length)
-//                                        bos.write(buffer, 0, length)
+                                    while (bis.read(buffer).also { length = it } != -1) {
+                                        bos.write(buffer, 0, length)
                                     }
                                 }
                             }
@@ -1186,7 +1193,7 @@ class Monitor @JvmOverloads constructor(
 
     //使用ContentResolver保存
     fun takePhotoUri(path: String, name: String, title: String?): Uri? {
-        val bitmap = mLastFrame ?: return null
+        val bitmap = snapshotLastFrame() ?: return null
 
         val contentResolver = context.contentResolver
         val value = ContentValues().apply {
@@ -1243,6 +1250,9 @@ class Monitor @JvmOverloads constructor(
             val service = context.getSystemService(Context.AUDIO_SERVICE)
             if (service is AudioManager) {
                 audioManager = service
+            } else {
+                Liotc.e("Monitor", "AudioManager is not available")
+                return
             }
         }
         if (isRegisterEarphonesReceiver) return
@@ -1251,7 +1261,18 @@ class Monitor @JvmOverloads constructor(
             earPhoneReceiver = EarphonesReceiver(audioManager, mVoiceType)
         }
         earPhoneReceiver?.voiceType = mVoiceType
-        context?.registerReceiver(earPhoneReceiver, earPhoneReceiver?.getIntentFilter())
+        val receiver = earPhoneReceiver ?: return
+        val filter = receiver.getIntentFilter()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            context.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            context.registerReceiver(receiver, filter)
+        }
+        // Android 6.0+ 再注册音频设备回调:设备就绪后的增删可更可靠地切换路由
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !isRegisterAudioDeviceCallback) {
+            isRegisterAudioDeviceCallback = true
+            audioManager.registerAudioDeviceCallback(receiver.audioDeviceCallback, null)
+        }
     }
 
     fun unregisterEarPhoneChangeListener() {
@@ -1260,6 +1281,12 @@ class Monitor @JvmOverloads constructor(
                 isRegisterEarphonesReceiver = false
                 earPhoneReceiver?.let { receiver ->
                     context?.unregisterReceiver(receiver)
+                }
+            }
+            if (isRegisterAudioDeviceCallback) {
+                isRegisterAudioDeviceCallback = false
+                earPhoneReceiver?.let { receiver ->
+                    audioManager.unregisterAudioDeviceCallback(receiver.audioDeviceCallback)
                 }
             }
         }

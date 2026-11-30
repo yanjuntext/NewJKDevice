@@ -2,23 +2,23 @@ package com.tutk.IOTC.camera
 
 import android.content.Context
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import com.tutk.IOTC.*
 import kotlinx.coroutines.*
-import kotlinx.coroutines.flow.flow
-import kotlinx.coroutines.flow.flowOn
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.InputStream
+import java.io.OutputStream
 import java.lang.ref.WeakReference
 
 /**
  * @Author: wangyj
  * @CreateDate: 2021/11/20
- * @Description: 文件下载、上传  文件目录
+ * @Description: 文件下载、上传、文件目录
  */
-/**
- * 设备端文件目录路径
- */
+
+/** 设备端文件目录路径 */
 enum class FileDirectory(val file: String) {
     RECORD_LOG("/mnt/config/record/log.txt"),
     WIFI_DEBUG("/mnt/config/wifi_debug.cgi"),
@@ -34,20 +34,22 @@ private const val SEND_MAX_BUF_SIZE = 2048
 private const val DOWNLOAD_WAIT_TIME = 15000
 private const val SEND_WAIT_TIME = 30000
 
-/**发送文件状态*/
+/** 连续超时次数上限，超过才 abort */
+private const val MAX_CONSECUTIVE_TIMEOUT = 3
+
+/** 发送队列积压阈值 */
+private const val SEND_QUEUE_BACKLOG_THRESHOLD = 1024000
+
+/** 进度回调粒度：每 1% 回调一次 */
+private const val PROGRESS_STEP = 1
+
+/** 发送文件状态 */
 enum class SendFileStatus {
     RDSENDER_STATE_START,
     RDSENDER_STATE_STOP,
     RDSENDER_STATE_SENDING,
 }
 
-/**
- * 文件发送状态
- * @param status 状态
- * @param total 文件总大小
- * @param sendTotal 已发送大小
- * @param progress 发送进度 百分比
- */
 internal data class SendFileInfo(
     val status: SendFileStatus,
     val total: Int,
@@ -55,427 +57,324 @@ internal data class SendFileInfo(
     val progress: Int
 )
 
-/**文件发送*/
+/**
+ * 文件发送。
+ *
+ * 流程严格按旧代码：
+ * 1. RDT_Create
+ * 2. ★ RDT_Read 等设备发 FILE_NAME（0x1）
+ * 3. 打开文件，算 fileSize
+ * 4. 发 FILE_SIZE（0x2）
+ * 5. RDT_Read 等设备发 FILE_START（0x4）
+ * 6. 循环 fis.read → RDT_Write 发数据
+ * 7. finally RDT_Destroy
+ */
 internal class SendFileJob(
     val avChannel: AVChannel?,
-    var isRunning: Boolean = false,
+    @Volatile var isRunning: Boolean = false,
     var iavChannelStatus: IAVChannelListener?
 ) {
-
     private val TAG = "SendFileJob"
-
 
     private val SESSION_MODE_LAN = 2
 
-    private val recBuf = ByteArray(REC_MAX_BUF_SIZE)
-    private val sendBuf = ByteArray(SEND_MAX_BUF_SIZE)
+    private var runJob: Job? = null
+    private var scope: CoroutineScope? = null
 
+    @Volatile
     private var mFis: InputStream? = null
 
     private var mContext: WeakReference<Context?>? = null
 
-    private var filePath: String? = null
-    private var fileUri: Uri? = null
-
-    private var runJob: Job? = null
-
-    private fun isActive() = runJob?.isActive == true
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     fun start(file: String?, context: Context?) {
-
-        if (isRunning) {
-            d("SendFileJob is Running,not rerun")
-            return
-        }
-        filePath = file
         mContext = WeakReference(context)
-        if (filePath.isNullOrEmpty()) {
-            d("SendFileJob is error because file is NULL")
-            return
-        }
-        var fileSize = 0
-        isRunning = true
-        var nTotalSendNum = 0
-        val mRecvRDTCommand = ByteArray(28)
-        val mSendRDTCommand = ByteArray(28)
-        runJob = GlobalScope.launch(Dispatchers.Main) {
-            flow {
-
-                while (isRunning && isActive()
-                    && ((avChannel?.SID ?: -1) < 0
-                            || (avChannel?.mAvIndex ?: -1) < 0
-                            || avChannel?.SID == IOTC_CONNECT_ING)
-                ) {
-                    delay(100)
-                }
-
-                val status = St_RDT_Status()
-                var nRead = 0
-                val RDT_ID = RDTAPIs.RDT_Create(avChannel?.SID ?: -1, SEND_WAIT_TIME, 3)
-
-                if (RDT_ID >= 0) {
-                    var runninttimes = 0
-                    while (isRunning && isActive()) {
-                        runninttimes++
-                        if (runninttimes > 3) {
-                            isRunning = false
-                        }
-
-                        if ((avChannel?.SID ?: -1) >= 0 && (avChannel?.mAvIndex ?: -1) >= 0) {
-                            nRead = RDTAPIs.RDT_Read(
-                                RDT_ID,
-                                recBuf,
-                                REC_MAX_BUF_SIZE,
-                                SEND_WAIT_TIME
-                            )
-                            if (nRead > 0) {
-                                System.arraycopy(recBuf, 0, mRecvRDTCommand, 0, 28)
-
-                                var type = mRecvRDTCommand[0]
-
-                                if (type != RDCTRLDEFs.RDT_COMMAND_FILE_NAME) {
-                                    d("type != RDCTRLDEFs.RDT_COMMAND_FILE_NAME [$type]")
-                                    break
-                                }
-                                val _filePath = filePath
-                                if (_filePath.isNullOrEmpty()) {
-                                    break
-                                }
-                                try {
-                                    mFis = if (mContext?.get() != null) {
-                                        mContext?.get()?.assets?.open(_filePath)
-                                    } else {
-                                        FileInputStream(_filePath)
-                                    }
-                                    val result = mFis?.use { fis ->
-                                        fileSize = fis.available()
-
-                                        val bFileSize = fileSize.toString().toByteArray()
-                                        System.arraycopy(
-                                            bFileSize,
-                                            0,
-                                            mSendRDTCommand,
-                                            1,
-                                            bFileSize.size
-                                        )
-                                        mSendRDTCommand[0] = RDCTRLDEFs.RDT_COMMAND_FILE_SIZE
-
-                                        nRead = RDTAPIs.RDT_Write(RDT_ID, mSendRDTCommand, 28)
-
-                                        if (nRead < 0) {
-                                            return@use -1
-                                        }
-                                        nRead = RDTAPIs.RDT_Read(
-                                            RDT_ID,
-                                            recBuf,
-                                            REC_MAX_BUF_SIZE,
-                                            SEND_WAIT_TIME
-                                        )
-
-                                        if (nRead < 0) {
-                                            return@use -1
-                                        }
-
-                                        System.arraycopy(recBuf, 0, mRecvRDTCommand, 0, 28)
-                                        type = mRecvRDTCommand[0]
-
-                                        if (type != RDCTRLDEFs.RDT_COMMAND_FILE_START) {
-                                            return@use -1
-                                        }
-                                        emit(
-                                            SendFileInfo(
-                                                SendFileStatus.RDSENDER_STATE_START,
-                                                fileSize,
-                                                nTotalSendNum,
-                                                ((nTotalSendNum * 1.0 / fileSize) * 100).toInt()
-                                            )
-                                        )
-
-                                        do {
-                                            nRead = mFis?.read(sendBuf) ?: 0
-                                            if (nRead < 0) {
-                                                d("The file sent successfully!")
-                                                break
-                                            }
-
-                                            nRead = RDTAPIs.RDT_Write(RDT_ID, sendBuf, nRead)
-                                            if (nRead < 0) {
-                                                break
-                                            }
-                                            if (RDTAPIs.RDT_Status_Check(
-                                                    RDT_ID,
-                                                    status
-                                                ) == RDTAPIs.RDT_ER_NoERROR
-                                            ) {
-                                                nTotalSendNum += nRead
-                                                emit(
-                                                    SendFileInfo(
-                                                        SendFileStatus.RDSENDER_STATE_SENDING,
-                                                        fileSize,
-                                                        nTotalSendNum,
-                                                        ((nTotalSendNum * 1.0 / fileSize) * 100).toInt()
-                                                    )
-                                                )
-                                                if (status.BufSizeInSendQueue > 1024000) {
-                                                    delay(1000)
-                                                }
-                                            } else {
-                                                break
-                                            }
-                                        } while (isRunning && isActive())
-
-                                        1
-                                    }
-                                    if (result != -1) {
-                                        break
-                                    }
-                                } catch (e: Exception) {
-                                    e.printStackTrace()
-                                }
-                            } else if (nRead == RDTAPIs.RDT_ER_TIMEOUT) {
-                                d("IOTCRDTApis.RDT_ER_TIMEOUT")
-                                break
-                            } else if (nRead < 0) {
-                                d("nRead < 0")
-                                break
-                            }
-
-                        } else {
-                            delay(32)
-                        }
-                    }
-                }
-                isRunning = false
-                emit(
-                    SendFileInfo(
-                        SendFileStatus.RDSENDER_STATE_STOP,
-                        fileSize,
-                        nTotalSendNum,
-                        ((nTotalSendNum * 1.0 / fileSize) * 100).toInt()
-                    )
-                )
-                RDTAPIs.RDT_Destroy(RDT_ID)
-            }.flowOn(Dispatchers.IO)
-                .collect {
-                    iavChannelStatus?.onAVChannelSendFileStatus(
-                        it.status,
-                        it.total,
-                        it.sendTotal,
-                        it.progress
-                    )
-                }
-        }
+        d("start(file=$file, context=${context != null})")
+        startInternal(
+            opener = { openFileStream(context, file) },
+            sizeProvider = { obtainSizeForFile(context, file) }
+        )
     }
 
     fun start(uri: Uri?, context: Context?) {
+        mContext = WeakReference(context)
+        d("start(uri=$uri, context=${context != null})")
+        startInternal(
+            opener = { openUriStream(context, uri) },
+            sizeProvider = { obtainSizeForUri(context, uri) }
+        )
+    }
+
+    private fun startInternal(
+        opener: () -> InputStream?,
+        sizeProvider: () -> Int
+    ) {
         if (isRunning) {
             d("SendFileJob is Running,not rerun")
             return
         }
-        fileUri = uri
-        mContext = WeakReference(context)
-        if (fileUri == null) {
-            d("SendFileJob is error because file is NULL")
+        val inputStream = opener()
+        if (inputStream == null) {
+            d("SendFileJob is error because inputStream is NULL")
+            emitStatus(SendFileStatus.RDSENDER_STATE_STOP, 0, 0, 0)
             return
         }
-        var fileSize = 0
         isRunning = true
-        var nTotalSendNum = 0
-        val mRecvRDTCommand = ByteArray(28)
-        val mSendRDTCommand = ByteArray(28)
-        runJob = GlobalScope.launch(Dispatchers.Main) {
 
-            flow {
+        val newScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        scope = newScope
+        runJob = newScope.launch {
+            val recBuf = ByteArray(REC_MAX_BUF_SIZE)
+            val sendBuf = ByteArray(SEND_MAX_BUF_SIZE)
+            val mRecvRDTCommand = ByteArray(28)
+            val mSendRDTCommand = ByteArray(28)
 
-                while (isRunning && isActive()
-                    && ((avChannel?.SID ?: -1) < 0
-                            || (avChannel?.mAvIndex ?: -1) < 0
-                            || avChannel?.SID == IOTC_CONNECT_ING)
-                ) {
-                    delay(100)
+            var fileSize = 0
+            var nTotalSendNum = 0
+            var rdtId = -1
+
+            try {
+                // ---- 等待连接 ----
+                d("start: waiting connection, SID=${avChannel?.SID}, avIndex=${avChannel?.mAvIndex}")
+                while (isRunning && isActive && !isConnected()) delay(100)
+                if (!isRunning || !isActive) {
+                    d("start: aborted before connected")
+                    return@launch
+                }
+                d("start: connected, SID=${avChannel?.SID}, avIndex=${avChannel?.mAvIndex}")
+
+                // ---- 1. RDT_Create ----
+                rdtId = RDTAPIs.RDT_Create(avChannel?.SID ?: -1, SEND_WAIT_TIME, 3)
+                d("RDT_Create rdtId=$rdtId")
+                if (rdtId < 0) {
+                    d("RDT_Create failed rdtId=$rdtId")
+                    emitStatus(SendFileStatus.RDSENDER_STATE_STOP, 0, 0, 0)
+                    return@launch
                 }
 
-                val status = St_RDT_Status()
-                var nRead = 0
-                val RDT_ID = RDTAPIs.RDT_Create(avChannel?.SID ?: -1, SEND_WAIT_TIME, 3)
-
-                if (RDT_ID >= 0) {
-                    var runninttimes = 0
-                    while (isRunning && isActive()) {
-                        runninttimes++
-                        if (runninttimes > 3) {
-                            isRunning = false
-                        }
-
-                        if ((avChannel?.SID ?: -1) >= 0 && (avChannel?.mAvIndex ?: -1) >= 0) {
-                            nRead = RDTAPIs.RDT_Read(
-                                RDT_ID,
-                                recBuf,
-                                REC_MAX_BUF_SIZE,
-                                SEND_WAIT_TIME
-                            )
-                            if (nRead > 0) {
-                                System.arraycopy(recBuf, 0, mRecvRDTCommand, 0, 28)
-
-                                var type = mRecvRDTCommand[0]
-
-                                if (type != RDCTRLDEFs.RDT_COMMAND_FILE_NAME) {
-                                    d("type != RDCTRLDEFs.RDT_COMMAND_FILE_NAME [$type]")
-                                    break
-                                }
-                                val _filePath = fileUri ?: break
-                                try {
-                                    mFis = if (mContext?.get() != null) {
-                                        mContext?.get()?.contentResolver?.openInputStream(_filePath)
-                                    } else null
-                                    val result = mFis?.use { fis ->
-                                        fileSize = fis.available()
-
-                                        val bFileSize = fileSize.toString().toByteArray()
-                                        System.arraycopy(
-                                            bFileSize,
-                                            0,
-                                            mSendRDTCommand,
-                                            1,
-                                            bFileSize.size
-                                        )
-                                        mSendRDTCommand[0] = RDCTRLDEFs.RDT_COMMAND_FILE_SIZE
-
-                                        nRead = RDTAPIs.RDT_Write(RDT_ID, mSendRDTCommand, 28)
-
-                                        if (nRead < 0) {
-                                            return@use -1
-                                        }
-                                        nRead = RDTAPIs.RDT_Read(
-                                            RDT_ID,
-                                            recBuf,
-                                            REC_MAX_BUF_SIZE,
-                                            SEND_WAIT_TIME
-                                        )
-
-                                        if (nRead < 0) {
-                                            return@use -1
-                                        }
-
-                                        System.arraycopy(recBuf, 0, mRecvRDTCommand, 0, 28)
-                                        type = mRecvRDTCommand[0]
-
-                                        if (type != RDCTRLDEFs.RDT_COMMAND_FILE_START) {
-                                            return@use -1
-                                        }
-                                        emit(
-                                            SendFileInfo(
-                                                SendFileStatus.RDSENDER_STATE_START,
-                                                fileSize,
-                                                nTotalSendNum,
-                                                ((nTotalSendNum * 1.0 / fileSize) * 100).toInt()
-                                            )
-                                        )
-
-                                        do {
-                                            nRead = mFis?.read(sendBuf) ?: 0
-                                            if (nRead < 0) {
-                                                d("The file sent successfully!")
-                                                break
-                                            }
-
-                                            nRead = RDTAPIs.RDT_Write(RDT_ID, sendBuf, nRead)
-                                            if (nRead < 0) {
-                                                break
-                                            }
-                                            if (RDTAPIs.RDT_Status_Check(
-                                                    RDT_ID,
-                                                    status
-                                                ) == RDTAPIs.RDT_ER_NoERROR
-                                            ) {
-                                                nTotalSendNum += nRead
-                                                emit(
-                                                    SendFileInfo(
-                                                        SendFileStatus.RDSENDER_STATE_SENDING,
-                                                        fileSize,
-                                                        nTotalSendNum,
-                                                        ((nTotalSendNum * 1.0 / fileSize) * 100).toInt()
-                                                    )
-                                                )
-                                                if (status.BufSizeInSendQueue > 1024000) {
-                                                    delay(1000)
-                                                }
-                                            } else {
-                                                break
-                                            }
-                                        } while (isRunning && isActive())
-
-                                        1
-                                    }
-                                    if (result != -1) {
-                                        break
-                                    }
-                                } catch (e: Exception) {
-                                    e.printStackTrace()
-                                }
-                            } else if (nRead == RDTAPIs.RDT_ER_TIMEOUT) {
-                                d("IOTCRDTApis.RDT_ER_TIMEOUT")
-                                break
-                            } else if (nRead < 0) {
-                                d("nRead < 0")
-                                break
-                            }
-
-                        } else {
-                            delay(32)
-                        }
-                    }
+                // ---- 2. ★ 先 RDT_Read 等设备发 FILE_NAME ----
+                var nRead = RDTAPIs.RDT_Read(rdtId, recBuf, REC_MAX_BUF_SIZE, SEND_WAIT_TIME)
+                d("recv FILE_NAME ret=$nRead")
+                if (nRead <= 0) {
+                    d("recv FILE_NAME failed ret=$nRead, abort")
+                    return@launch
                 }
-                isRunning = false
-                emit(
-                    SendFileInfo(
-                        SendFileStatus.RDSENDER_STATE_STOP,
-                        fileSize,
-                        nTotalSendNum,
-                        ((nTotalSendNum * 1.0 / fileSize) * 100).toInt()
-                    )
+                System.arraycopy(recBuf, 0, mRecvRDTCommand, 0, 28)
+                val recvCmd = mRecvRDTCommand[0].toInt() and 0xFF
+                d(
+                    "recv cmd=0x${recvCmd.toHexString()} " +
+                            "expect=0x${(RDCTRLDEFs.RDT_COMMAND_FILE_NAME.toInt() and 0xFF).toHexString()}"
                 )
-                RDTAPIs.RDT_Destroy(RDT_ID)
-            }.flowOn(Dispatchers.IO)
-                .collect {
-                    iavChannelStatus?.onAVChannelSendFileStatus(
-                        it.status,
-                        it.total,
-                        it.sendTotal,
-                        it.progress
-                    )
+                if (mRecvRDTCommand[0] != RDCTRLDEFs.RDT_COMMAND_FILE_NAME) {
+                    d("recv cmd mismatch, abort")
+                    return@launch
                 }
 
+                // ---- 3. 打开文件，算 fileSize ----
+                inputStream.use { fis ->
+                    mFis = fis
+                    fileSize = sizeProvider()
+                    d("start: sizeProvider=$fileSize, fisClass=${fis.javaClass.simpleName}")
+                    if (fileSize <= 0) {
+                        fileSize = runCatching { fis.available() }.getOrDefault(0)
+                        d("start: sizeProvider invalid, fallback available()=$fileSize")
+                    }
+
+                    // ---- 4. 发 FILE_SIZE ----
+                    val bFileSize = fileSize.toString().toByteArray()
+                    mSendRDTCommand[0] = RDCTRLDEFs.RDT_COMMAND_FILE_SIZE
+                    val copyLen = minOf(bFileSize.size, mSendRDTCommand.size - 1)
+                    System.arraycopy(bFileSize, 0, mSendRDTCommand, 1, copyLen)
+
+                    nRead = RDTAPIs.RDT_Write(rdtId, mSendRDTCommand, 28)
+                    d("send FILE_SIZE fileSize=$fileSize ret=$nRead")
+                    if (nRead < 0) {
+                        d("send FILE_SIZE failed ret=$nRead, abort")
+                        return@use
+                    }
+
+                    // ---- 5. RDT_Read 等 FILE_START ----
+                    nRead = RDTAPIs.RDT_Read(rdtId, recBuf, REC_MAX_BUF_SIZE, SEND_WAIT_TIME)
+                    d("recv FILE_START ret=$nRead")
+                    if (nRead <= 0) {
+                        d("recv FILE_START failed ret=$nRead, abort")
+                        return@use
+                    }
+                    System.arraycopy(recBuf, 0, mRecvRDTCommand, 0, 28)
+                    val startCmd = mRecvRDTCommand[0].toInt() and 0xFF
+                    d(
+                        "recv cmd=0x${startCmd.toHexString()} " +
+                                "expect=0x${(RDCTRLDEFs.RDT_COMMAND_FILE_START.toInt() and 0xFF).toHexString()}"
+                    )
+                    if (mRecvRDTCommand[0] != RDCTRLDEFs.RDT_COMMAND_FILE_START) {
+                        d("recv cmd mismatch, abort")
+                        return@use
+                    }
+
+                    emitStatus(SendFileStatus.RDSENDER_STATE_START, fileSize, 0, 0)
+
+                    // ---- 6. 循环发数据 ----
+                    val status = St_RDT_Status()
+                    var lastEmittedProgress = 0
+                    var loopCount = 0
+                    do {
+                        nRead = fis.read(sendBuf)
+                        loopCount++
+                        if (nRead < 0) {
+                            d("read file EOF after $loopCount loops, totalSent=$nTotalSendNum")
+                            break
+                        }
+                        if (nRead == 0) {
+                            delay(10)
+                            continue
+                        }
+
+                        nRead = RDTAPIs.RDT_Write(rdtId, sendBuf, nRead)
+                        if (nRead < 0) {
+                            d("RDT_Write data failed ret=$nRead, loop=$loopCount")
+                            break
+                        }
+
+                        if (RDTAPIs.RDT_Status_Check(rdtId, status) == RDTAPIs.RDT_ER_NoERROR) {
+                            nTotalSendNum += nRead
+                            val progress = progressOf(nTotalSendNum, fileSize)
+                            if (progress - lastEmittedProgress >= PROGRESS_STEP || progress >= 100) {
+                                lastEmittedProgress = progress
+                                emitStatus(
+                                    SendFileStatus.RDSENDER_STATE_SENDING,
+                                    fileSize,
+                                    nTotalSendNum,
+                                    progress
+                                )
+                            }
+                            if (status.BufSizeInSendQueue > SEND_QUEUE_BACKLOG_THRESHOLD) {
+                                delay(1000)
+                            }
+                        } else {
+                            d("RDT_Status_Check failed, abort loop")
+                            break
+                        }
+                    } while (isRunning && isActive)
+
+                    d("send loop end: totalSent=$nTotalSendNum, fileSize=$fileSize")
+                }
+            } catch (e: CancellationException) {
+                d("send cancelled")
+                throw e
+            } catch (e: Exception) {
+                e("send file error=${e.message}")
+            } finally {
+                d("finally: rdtId=$rdtId, totalSent=$nTotalSendNum, fileSize=$fileSize")
+                if (rdtId >= 0) {
+                    runCatching { RDTAPIs.RDT_Destroy(rdtId) }
+                    d("RDT_Destroy rdtId=$rdtId")
+                }
+                mFis = null
+                isRunning = false
+                emitStatus(
+                    SendFileStatus.RDSENDER_STATE_STOP,
+                    fileSize,
+                    nTotalSendNum,
+                    progressOf(nTotalSendNum, fileSize)
+                )
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------
+    // 流打开
+    // ---------------------------------------------------------------
+
+    private fun openFileStream(context: Context?, file: String?): InputStream? {
+        if (file.isNullOrEmpty()) return null
+        return try {
+            if (file.startsWith("/")) FileInputStream(file)
+            else context?.assets?.open(file)
+        } catch (e: Exception) {
+            e("open file fail path=$file err=${e.message}")
+            null
+        }
+    }
+
+    private fun openUriStream(context: Context?, uri: Uri?): InputStream? {
+        if (uri == null || context == null) return null
+        return runCatching {
+            context.contentResolver.openInputStream(uri)
+        }.getOrElse {
+            e("open uri fail uri=$uri err=${it.message}")
+            null
+        }
+    }
+
+    // ---------------------------------------------------------------
+    // 大小查询（只查不读，不消耗流）
+    // ---------------------------------------------------------------
+
+    private fun obtainSizeForFile(context: Context?, file: String?): Int {
+        if (file.isNullOrEmpty()) return 0
+        return try {
+            if (file.startsWith("/")) {
+                FileInputStream(file).use { it.channel.size().toInt() }
+            } else {
+                val afd = context?.assets?.openFd(file) ?: return 0
+                val len = afd.length
+                afd.close()
+                if (len > 0) len.toInt() else 0
+            }
+        } catch (e: Exception) {
+            e("obtainSizeForFile fail file=$file err=${e.message}")
+            0
+        }
+    }
+
+    private fun obtainSizeForUri(context: Context?, uri: Uri?): Int {
+        if (context == null || uri == null) return 0
+        return try {
+            context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { afd ->
+                val len = afd.length
+                if (len > 0) len.toInt() else 0
+            } ?: 0
+        } catch (e: Exception) {
+            e("obtainSizeForUri fail uri=$uri err=${e.message}")
+            0
         }
     }
 
     fun stop() {
         isRunning = false
+        scope?.cancel()
+        scope = null
+        runJob = null
+        d("send stop---------")
     }
 
-
-    private fun d(msg: String) {
-        Liotc.d(TAG, "$msg   uid[${avChannel?.uid}]")
+    private fun isConnected(): Boolean {
+        val ch = avChannel ?: return false
+        return ch.SID >= 0 && ch.mAvIndex >= 0 && ch.SID != IOTC_CONNECT_ING
     }
 
-    private fun i(msg: String) {
-        Liotc.i(TAG, "$msg   uid[${avChannel?.uid}]")
+    private fun emitStatus(status: SendFileStatus, total: Int, sent: Int, progress: Int) {
+        mainHandler.post {
+            iavChannelStatus?.onAVChannelSendFileStatus(status, total, sent, progress)
+        }
     }
 
-    private fun e(msg: String) {
-        Liotc.e(TAG, "$msg   uid[${avChannel?.uid}]")
-    }
+    private fun progressOf(sent: Int, total: Int): Int =
+        if (total > 0) ((sent.toLong() * 100) / total).toInt().coerceIn(0, 100) else 0
+
+    private fun d(msg: String) = Liotc.d(TAG, "$msg   uid[${avChannel?.uid}]")
+    private fun i(msg: String) = Liotc.i(TAG, "$msg   uid[${avChannel?.uid}]")
+    private fun e(msg: String) = Liotc.e(TAG, "$msg   uid[${avChannel?.uid}]")
 }
 
-/**文件下载状态*/
+/** 文件下载状态 */
 enum class DownLoadFileStatus {
     DOWNLOAD_STATE_START,
     DOWNLOAD_STATE_CLOSED,
     DOWNLOAD_STATE_SENDING,
     DOWNLOAD_STATE_CANCEL,
     DOWNLOAD_STATE_FINISH,
-
-    //已经有一个再下载了，不能同时开启多个下载
     DOWNLOAD_STATE_HAD_DOWNLOAD,
     DOWNLOAD_STATE_ERROR
 }
@@ -485,19 +384,31 @@ internal data class DownLoadInfo(
     val total: Long,
     val downloadTotal: Long,
     val progress: Int,
-    val dstFilePath:String? = null,
-    val dstUri:Uri? = null
+    val dstFilePath: String? = null,
+    val dstUri: Uri? = null
 )
 
-/**文件下载*/
+/**
+ * 文件下载。
+ *
+ * 流程严格按旧代码：
+ * 1. RDT_Create
+ * 2. 发 FILE_NAME（0x1）
+ * 3. RDT_Read 等设备回 FILE_SIZE（0x2）
+ * 4. 发 FILE_START（0x4）
+ * 5. 循环 RDT_Read 收数据 → 写文件
+ * 6. 发 FILE_STOP（0x5）
+ * 7. finally RDT_Destroy
+ */
 internal class DownFileJob(
     val avChannel: AVChannel?,
-    var isRunning: Boolean = false,
+    @Volatile var isRunning: Boolean = false,
     var iavChannelStatus: IAVChannelListener?
 ) {
     private val TAG = "DownFileJob"
 
     private var runJob: Job? = null
+    private var scope: CoroutineScope? = null
 
     private var srcFile: String? = null
     private var dstFile: String? = null
@@ -505,719 +416,372 @@ internal class DownFileJob(
 
     private var mContext: WeakReference<Context>? = null
 
-
     private val STRUCT_SIZE = 128
     private val RECVBUF_SIZE = 1024
 
-    private fun isActive() = runJob?.isActive == true
+    private val mainHandler = Handler(Looper.getMainLooper())
 
-    /**
-     * @param srcFile 设备对应的待下载的文件
-     * @param dstFile 下载好的文件保存的路径
-     */
     fun start(srcFile: String?, dstFile: String?) {
         if (isRunning) {
             d("is Running,not rerun")
-            iavChannelStatus?.onAVChanneldownloadFileStatus(
-                DownLoadFileStatus.DOWNLOAD_STATE_HAD_DOWNLOAD,
-                0,
-                0,
-                0,dstFile,null
+            emitStatus(
+                DownLoadFileStatus.DOWNLOAD_STATE_HAD_DOWNLOAD, 0, 0, 0,
+                dstFile = dstFile, dstUri = null
             )
             return
         }
-
         if (srcFile.isNullOrEmpty() || dstFile.isNullOrEmpty()) {
             d("srcFile is NULL or dstFile is NULL srcFile=[$srcFile],dstFile=[$dstFile]")
-            iavChannelStatus?.onAVChanneldownloadFileStatus(
-                DownLoadFileStatus.DOWNLOAD_STATE_ERROR,
-                0,
-                0,
-                0,
-                dstFile,null
+            emitStatus(
+                DownLoadFileStatus.DOWNLOAD_STATE_ERROR, 0, 0, 0,
+                dstFile = dstFile, dstUri = null
             )
             return
         }
-        isRunning = true
         this.dstFile = dstFile
         this.srcFile = srcFile
-        runJob = GlobalScope.launch(Dispatchers.Main) {
-            flow {
-                val recvBuf = ByteArray(RECVBUF_SIZE)
-                val recvRDTCommand = ByteArray(STRUCT_SIZE)
-                val sendRDTCommand = ByteArray(STRUCT_SIZE)
-
-                while (isRunning && isActive()
-                    && ((avChannel?.SID ?: -1) < 0
-                            || (avChannel?.mAvIndex ?: -1) < 0
-                            || avChannel?.SID == IOTC_CONNECT_ING)
-                ) {
-                    delay(100)
-                }
-
-                var rdt_id = -1
-                var total = 0L
-                var readTotal = 0L
-                if (isRunning && isActive()) {
-                    val stRdtStatus = St_RDT_Status()
-                    val sid = avChannel?.SID ?: -1
-                    d("sid[$sid],[${avChannel?.SID}],srcFile[$srcFile],dstFile[$dstFile]")
-
-                    if (sid >= 0) {
-                        rdt_id = RDTAPIs.RDT_Create(sid, DOWNLOAD_WAIT_TIME, 3)
-                        d("RDT_ID=[$rdt_id]")
-
-                        while (isRunning && isActive() && !srcFile.isNullOrEmpty() && !dstFile.isNullOrEmpty() && rdt_id >= 0) {
-
-                            if ((avChannel?.SID ?: -1) >= 0 && (avChannel?.mAvIndex ?: -1) >= 0) {
-                                val srcFileArray = srcFile.toByteArray()
-                                var cmd = RDCTRLDEFs.RDT_COMMAND_FILE_NAME
-                                sendRDTCommand[0] = cmd
-                                val size =
-                                    if (srcFileArray.size < STRUCT_SIZE) srcFileArray.size else STRUCT_SIZE
-                                System.arraycopy(srcFileArray, 0, sendRDTCommand, 1, size)
-                                var result = RDTAPIs.RDT_Write(rdt_id, sendRDTCommand, STRUCT_SIZE)
-                                d("RDT_Write result[$result]")
-                                if (result < 0 || !isRunning || !isActive()) {
-                                    d("RDT_Write break [$isRunning],[$isActive]")
-                                    if (isActive()) {
-                                        emit(
-                                            DownLoadInfo(
-                                                DownLoadFileStatus.DOWNLOAD_STATE_ERROR,
-                                                0,
-                                                0,
-                                                0,
-                                                dstFile
-                                            )
-                                        )
-                                    }
-                                    break
-                                }
-
-                                result = RDTAPIs.RDT_Read(
-                                    rdt_id,
-                                    recvBuf,
-                                    RECVBUF_SIZE,
-                                    DOWNLOAD_WAIT_TIME
-                                )
-                                System.arraycopy(recvBuf, 0, recvRDTCommand, 0, STRUCT_SIZE)
-                                d("RDT_Read result[$result]")
-                                if (result < 0 || !isRunning || !isActive()) {
-                                    d("RDT_Read break")
-                                    if (isActive()) {
-                                        emit(
-                                            DownLoadInfo(
-                                                DownLoadFileStatus.DOWNLOAD_STATE_ERROR,
-                                                0,
-                                                0,
-                                                0,
-                                                dstFile
-                                            )
-                                        )
-                                    }
-                                    break
-                                }
-
-                                cmd = recvRDTCommand[0]
-                                d("recvRDTCommand[0] cmd[$cmd]")
-                                if (cmd != RDCTRLDEFs.RDT_COMMAND_FILE_SIZE) {
-                                    d("recvRDTCommand[0] break")
-                                    break
-                                }
-
-                                val sizeArray = ByteArray(8)
-                                System.arraycopy(recvRDTCommand, 1, sizeArray, 0, 8)
-                                d("total read str [${sizeArray.getString()}]")
-                                d("total read str2Int [${(sizeArray.getString()).toInt()}]")
-                                total = (sizeArray.getString()).toInt().toLong()
-                                d("total read[$total]")
-
-                                val startArray = RDCTRLDEFs.parseContent(
-                                    RDCTRLDEFs.RDT_COMMAND_FILE_START,
-                                    "Start".toByteArray()
-                                )
-                                result = RDTAPIs.RDT_Write(rdt_id, startArray, STRUCT_SIZE)
-                                d("start result [$result]")
-
-                                if (result < 0 || !isRunning || !isActive()) {
-                                    d("start break")
-                                    if (isActive()) {
-                                        emit(
-                                            DownLoadInfo(
-                                                DownLoadFileStatus.DOWNLOAD_STATE_ERROR,
-                                                0,
-                                                0,
-                                                0,
-                                                dstFile
-                                            )
-                                        )
-                                    }
-                                    break
-                                }
-
-                                if (RDTAPIs.RDT_Status_Check(
-                                        rdt_id,
-                                        stRdtStatus
-                                    ) < 0 || !isRunning || !isActive()
-                                ) {
-                                    d("RDT_Status_Check break")
-                                    if (isActive()) {
-                                        emit(
-                                            DownLoadInfo(
-                                                DownLoadFileStatus.DOWNLOAD_STATE_ERROR,
-                                                0,
-                                                0,
-                                                0,
-                                                dstFile
-                                            )
-                                        )
-                                    }
-                                    break
-                                }
-
-                                try {
-
-                                    FileOutputStream(this@DownFileJob.dstFile).use { fos ->
-                                        if (isActive()) {
-                                            emit(
-                                                DownLoadInfo(
-                                                    DownLoadFileStatus.DOWNLOAD_STATE_START,
-                                                    total,
-                                                    0,
-                                                    0,
-                                                    dstFile
-                                                )
-                                            )
-                                        }
-                                        do {
-                                            val laveSize = total - readTotal
-
-                                            val readSize =
-                                                if (laveSize > RECVBUF_SIZE) RECVBUF_SIZE else laveSize
-
-                                            result = RDTAPIs.RDT_Read(
-                                                rdt_id, recvBuf, readSize.toInt(),
-                                                DOWNLOAD_WAIT_TIME
-                                            )
-                                            d("start write src result[$result]")
-                                            if (result < 0 && result != RDTAPIs.RDT_ER_TIMEOUT) {
-                                                break
-                                            }
-
-                                            readTotal += result
-
-                                            fos.write(recvBuf, 0, result)
-                                            if (isActive()) {
-                                                emit(
-                                                    DownLoadInfo(
-                                                        DownLoadFileStatus.DOWNLOAD_STATE_SENDING,
-                                                        total,
-                                                        readTotal,
-                                                        (readTotal * 1.0 / total * 100).toInt(),
-                                                        dstFile
-                                                    )
-                                                )
-                                            }
-
-                                        } while (isRunning && isActive() && readTotal < total)
-                                        if (isActive()) {
-                                            if (isRunning) {
-                                                emit(
-                                                    DownLoadInfo(
-                                                        DownLoadFileStatus.DOWNLOAD_STATE_FINISH,
-                                                        total,
-                                                        readTotal,
-                                                        (readTotal * 1.0 / total * 100).toInt(),
-                                                        dstFile
-                                                    )
-                                                )
-                                            } else {
-                                                emit(
-                                                    DownLoadInfo(
-                                                        DownLoadFileStatus.DOWNLOAD_STATE_CANCEL,
-                                                        total,
-                                                        readTotal,
-                                                        (readTotal * 1.0 / total * 100).toInt(),
-                                                        dstFile
-                                                    )
-                                                )
-                                            }
-                                        }
-                                    }
-                                } catch (e: Exception) {
-                                    e.printStackTrace()
-                                }
-                                val stopArray = RDCTRLDEFs.parseContent(
-                                    RDCTRLDEFs.RDT_COMMAND_FILE_STOP,
-                                    "Stop".toByteArray()
-                                )
-                                d("send stop")
-                                RDTAPIs.RDT_Write(rdt_id, stopArray, STRUCT_SIZE)
-                                break
-                            } else {
-                                isRunning = false
-                                emit(
-                                    DownLoadInfo(
-                                        DownLoadFileStatus.DOWNLOAD_STATE_ERROR,
-                                        0,
-                                        0,
-                                        0,
-                                        dstFile
-                                    )
-                                )
-                            }
-
-                        }
-                    } else {
-                        emit(DownLoadInfo(DownLoadFileStatus.DOWNLOAD_STATE_ERROR, 0, 0, 0,dstFile))
-                    }
-                } else {
-                    if (isActive()) {
-                        emit(
-                            DownLoadInfo(
-                                DownLoadFileStatus.DOWNLOAD_STATE_ERROR,
-                                total,
-                                readTotal,
-                                0,
-                                dstFile
-                            )
-                        )
-                    }
-                }
-
-                if (rdt_id >= 0) {
-                    d("send destory")
-                    RDTAPIs.RDT_Destroy(rdt_id)
-                }
-
-                if (isActive()) {
-                    emit(
-                        DownLoadInfo(
-                            DownLoadFileStatus.DOWNLOAD_STATE_CLOSED,
-                            total,
-                            readTotal,
-                            if (total > 0) ((readTotal * 1.0 / total * 100).toInt()) else 0,
-                            dstFile
-                        )
-                    )
-                }
-                this@DownFileJob.srcFile = null
-                this@DownFileJob.dstFile = null
-            }.flowOn(Dispatchers.IO)
-                .collect {
-                    d("collect iavChannelStatus[${iavChannelStatus == null}]")
-
-                    iavChannelStatus?.onAVChanneldownloadFileStatus(
-                        it.status,
-                        it.total.toInt(),
-                        it.downloadTotal.toInt(),
-                        it.progress,
-                        it.dstFilePath,
-                        it.dstUri
-                    )
-                }
-        }
-
+        this.dstUri = null
+        d("start(srcFile=$srcFile, dstFile=$dstFile)")
+        startInternal(srcFile, dstFile, null) { FileOutputStream(dstFile) }
     }
 
     fun start(context: Context?, srcFile: String?, dstUri: Uri?) {
         if (isRunning) {
             d("is Running,not rerun")
-            iavChannelStatus?.onAVChanneldownloadFileStatus(
-                DownLoadFileStatus.DOWNLOAD_STATE_HAD_DOWNLOAD,
-                0,
-                0,
-                0, null,
-                dstUri = dstUri
+            emitStatus(
+                DownLoadFileStatus.DOWNLOAD_STATE_HAD_DOWNLOAD, 0, 0, 0,
+                dstFile = null, dstUri = dstUri
             )
             return
         }
         if (srcFile.isNullOrEmpty() || dstUri == null || context == null) {
-            d("srcFile is NULL or dstFile is NULL srcFile=[$srcFile],dstUri=[$dstUri]")
-            iavChannelStatus?.onAVChanneldownloadFileStatus(
-                DownLoadFileStatus.DOWNLOAD_STATE_ERROR,
-                0,
-                0,
-                0,
-                null,
-                dstUri = dstUri
+            d("srcFile is NULL or dstUri is NULL srcFile=[$srcFile],dstUri=[$dstUri]")
+            emitStatus(
+                DownLoadFileStatus.DOWNLOAD_STATE_ERROR, 0, 0, 0,
+                dstFile = null, dstUri = dstUri
             )
             return
         }
         this.dstUri = dstUri
         this.srcFile = srcFile
+        this.dstFile = null
         mContext = WeakReference(context)
-        isRunning = true
-        runJob = GlobalScope.launch(Dispatchers.Main) {
-            flow {
-                val recvBuf = ByteArray(RECVBUF_SIZE)
-                val recvRDTCommand = ByteArray(STRUCT_SIZE)
-                val sendRDTCommand = ByteArray(STRUCT_SIZE)
-                while (isRunning && isActive() && ((avChannel?.SID
-                        ?: -1) < 0 || (avChannel?.mAvIndex ?: -1) < 0)
-                ) {
-                    delay(100)
-                }
-                var rdt_id = -1
-                var total = 0L
-                var readTotal = 0L
-                if (isRunning && isActive()) {
-                    val stRdtStatus = St_RDT_Status()
-                    val sid = avChannel?.SID ?: -1
-                    d("sid[$sid],[${avChannel?.SID}],srcFile[$srcFile],dstUri[$dstUri]")
-
-                    if (sid >= 0) {
-                        rdt_id = RDTAPIs.RDT_Create(sid, DOWNLOAD_WAIT_TIME, 3)
-                        d("RDT_ID=[$rdt_id]")
-
-                        while (isRunning && isActive() && !srcFile.isNullOrEmpty() && this@DownFileJob.dstUri != null && rdt_id >= 0) {
-
-                            if ((avChannel?.SID ?: -1) >= 0 && (avChannel?.mAvIndex ?: -1) >= 0) {
-                                val srcFileArray = srcFile.toByteArray()
-                                var cmd = RDCTRLDEFs.RDT_COMMAND_FILE_NAME
-                                sendRDTCommand[0] = cmd
-                                val size =
-                                    if (srcFileArray.size < STRUCT_SIZE) srcFileArray.size else STRUCT_SIZE
-                                System.arraycopy(srcFileArray, 0, sendRDTCommand, 1, size)
-                                var result = RDTAPIs.RDT_Write(rdt_id, sendRDTCommand, STRUCT_SIZE)
-                                d("RDT_Write result[$result]")
-                                if (result < 0 || !isRunning || !isActive()) {
-                                    d("RDT_Write break")
-                                    if (isActive()) {
-                                        emit(
-                                            DownLoadInfo(
-                                                DownLoadFileStatus.DOWNLOAD_STATE_ERROR,
-                                                0,
-                                                0,
-                                                0,
-                                                dstUri = dstUri
-                                            )
-                                        )
-                                    }
-                                    break
-                                }
-
-                                result = RDTAPIs.RDT_Read(
-                                    rdt_id,
-                                    recvBuf,
-                                    RECVBUF_SIZE,
-                                    DOWNLOAD_WAIT_TIME
-                                )
-
-                                System.arraycopy(recvBuf, 0, recvRDTCommand, 0, STRUCT_SIZE)
-                                d("RDT_Read result[$result]")
-                                if (result < 0 || !isRunning || !isActive()) {
-                                    d("RDT_Read break")
-                                    if (isActive()) {
-                                        emit(
-                                            DownLoadInfo(
-                                                DownLoadFileStatus.DOWNLOAD_STATE_ERROR,
-                                                0,
-                                                0,
-                                                0,
-                                                dstUri = dstUri
-                                            )
-                                        )
-                                    }
-                                    break
-                                }
-
-                                cmd = recvRDTCommand[0]
-                                d("recvRDTCommand[0] cmd[$cmd]")
-                                if (cmd != RDCTRLDEFs.RDT_COMMAND_FILE_SIZE) {
-                                    d("recvRDTCommand[0] break")
-                                    break
-                                }
-
-                                val sizeArray = ByteArray(8)
-                                System.arraycopy(recvRDTCommand, 1, sizeArray, 0, 8)
-                                total = (sizeArray.getString()).toLong()
-                                d("total read[$total]")
-
-                                val startArray = RDCTRLDEFs.parseContent(
-                                    RDCTRLDEFs.RDT_COMMAND_FILE_START,
-                                    "Start".toByteArray()
-                                )
-                                result = RDTAPIs.RDT_Write(rdt_id, startArray, STRUCT_SIZE)
-                                d("start result [$result]")
-
-                                if (result < 0 || !isRunning || !isActive()) {
-                                    d("start break")
-                                    if (isActive()) {
-                                        emit(
-                                            DownLoadInfo(
-                                                DownLoadFileStatus.DOWNLOAD_STATE_ERROR,
-                                                0,
-                                                0,
-                                                0,
-                                                dstUri = dstUri
-                                            )
-                                        )
-                                    }
-                                    break
-                                }
-
-                                if (RDTAPIs.RDT_Status_Check(
-                                        rdt_id,
-                                        stRdtStatus
-                                    ) < 0 || !isRunning || !isActive()
-                                ) {
-                                    d("RDT_Status_Check break")
-                                    if (isActive()) {
-                                        emit(
-                                            DownLoadInfo(
-                                                DownLoadFileStatus.DOWNLOAD_STATE_ERROR,
-                                                0,
-                                                0,
-                                                0,
-                                                dstUri = dstUri
-                                            )
-                                        )
-                                    }
-                                    break
-                                }
-
-
-                                kotlin.runCatching {
-                                    this@DownFileJob.dstUri?.let { uri ->
-                                        mContext?.get()?.contentResolver?.openOutputStream(uri)
-                                            ?.use { fos ->
-                                                if (isActive()) {
-                                                    emit(
-                                                        DownLoadInfo(
-                                                            DownLoadFileStatus.DOWNLOAD_STATE_START,
-                                                            total,
-                                                            0,
-                                                            0,
-                                                            dstUri = dstUri
-                                                        )
-                                                    )
-                                                }
-                                                do {
-                                                    val laveSize = total - readTotal
-
-                                                    val readSize =
-                                                        if (laveSize > RECVBUF_SIZE) RECVBUF_SIZE else laveSize
-
-                                                    result = RDTAPIs.RDT_Read(
-                                                        rdt_id, recvBuf, readSize.toInt(),
-                                                        DOWNLOAD_WAIT_TIME
-                                                    )
-                                                    d("start write src result[$result]")
-                                                    if (result < 0 && result != RDTAPIs.RDT_ER_TIMEOUT) {
-                                                        break
-                                                    }
-
-                                                    readTotal += result
-
-                                                    fos.write(recvBuf, 0, result)
-                                                    if (isActive()) {
-                                                        emit(
-                                                            DownLoadInfo(
-                                                                DownLoadFileStatus.DOWNLOAD_STATE_SENDING,
-                                                                total,
-                                                                readTotal,
-                                                                (readTotal * 1.0 / total * 100).toInt(),
-                                                                dstUri = dstUri
-                                                            )
-                                                        )
-                                                    }
-
-                                                } while (isRunning && isActive() && readTotal < total)
-                                                if (isActive()) {
-                                                    if (isRunning) {
-                                                        emit(
-                                                            DownLoadInfo(
-                                                                DownLoadFileStatus.DOWNLOAD_STATE_FINISH,
-                                                                total,
-                                                                readTotal,
-                                                                (readTotal * 1.0 / total * 100).toInt(),
-                                                                dstUri = dstUri
-                                                            )
-                                                        )
-                                                    } else {
-                                                        emit(
-                                                            DownLoadInfo(
-                                                                DownLoadFileStatus.DOWNLOAD_STATE_CANCEL,
-                                                                total,
-                                                                readTotal,
-                                                                (readTotal * 1.0 / total * 100).toInt(),
-                                                                dstUri = dstUri
-                                                            )
-                                                        )
-                                                    }
-                                                }
-                                            }
-                                    }
-                                }.onFailure {
-                                    it.printStackTrace()
-                                }
-                                val stopArray = RDCTRLDEFs.parseContent(
-                                    RDCTRLDEFs.RDT_COMMAND_FILE_STOP,
-                                    "Stop".toByteArray()
-                                )
-                                d("send stop")
-                                RDTAPIs.RDT_Write(rdt_id, stopArray, STRUCT_SIZE)
-                            } else {
-                                isRunning = false
-                                emit(
-                                    DownLoadInfo(
-                                        DownLoadFileStatus.DOWNLOAD_STATE_ERROR,
-                                        0,
-                                        0,
-                                        0,
-                                        dstUri = dstUri
-                                    )
-                                )
-                            }
-
-                        }
-                    } else {
-                        emit(DownLoadInfo(DownLoadFileStatus.DOWNLOAD_STATE_ERROR, 0, 0, 0,
-                            dstUri = dstUri))
-                    }
-                } else {
-                    if (isActive()) {
-                        emit(
-                            DownLoadInfo(
-                                DownLoadFileStatus.DOWNLOAD_STATE_ERROR,
-                                total,
-                                readTotal,
-                                0,
-                                dstUri = dstUri
-                            )
-                        )
-                    }
-                }
-
-                if (rdt_id >= 0) {
-                    d("RDT_Destroy [$rdt_id]")
-                    RDTAPIs.RDT_Destroy(rdt_id)
-                }
-
-                if (isActive()) {
-                    emit(
-                        DownLoadInfo(
-                            DownLoadFileStatus.DOWNLOAD_STATE_CLOSED,
-                            total,
-                            readTotal,
-                            if (total > 0) ((readTotal * 1.0 / total * 100).toInt()) else 0,
-                            dstUri = dstUri
-                        )
-                    )
-                }
-                this@DownFileJob.srcFile = null
-                this@DownFileJob.dstUri = null
-
-            }.flowOn(Dispatchers.IO)
-                .collect {
-
-
-                    iavChannelStatus?.onAVChanneldownloadFileStatus(
-                        it.status,
-                        it.total.toInt(),
-                        it.downloadTotal.toInt(),
-                        it.progress,
-                        it.dstFilePath,
-                        it.dstUri
-                    )
-                }
+        d("start(context, srcFile=$srcFile, dstUri=$dstUri)")
+        startInternal(srcFile, null, dstUri) {
+            context.contentResolver.openOutputStream(dstUri)
         }
     }
 
+    private fun startInternal(
+        srcFile: String,
+        dstFile: String?,
+        dstUri: Uri?,
+        outputFactory: () -> OutputStream?
+    ) {
+        isRunning = true
+        val newScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        scope = newScope
+        runJob = newScope.launch {
+            val recvBuf = ByteArray(RECVBUF_SIZE)
+            val recvRDTCommand = ByteArray(STRUCT_SIZE)
+            val sendRDTCommand = ByteArray(STRUCT_SIZE)
+
+            var rdtId = -1
+            var total = 0L
+            var readTotal = 0L
+            var errorEmitted = false
+
+            try {
+                d("start: waiting connection, SID=${avChannel?.SID}, avIndex=${avChannel?.mAvIndex}")
+                while (isRunning && isActive && !isConnected()) delay(100)
+                if (!isRunning || !isActive) {
+                    d("start: aborted before connected")
+                    return@launch
+                }
+                d("start: connected, SID=${avChannel?.SID}, avIndex=${avChannel?.mAvIndex}")
+
+                val sid = avChannel?.SID ?: -1
+                if (sid < 0) {
+                    emitStatus(DownLoadFileStatus.DOWNLOAD_STATE_ERROR, 0, 0, 0, dstFile, dstUri)
+                    errorEmitted = true
+                    return@launch
+                }
+
+                rdtId = RDTAPIs.RDT_Create(sid, DOWNLOAD_WAIT_TIME, 3)
+                d("RDT_Create rdtId=$rdtId srcFile=$srcFile")
+                if (rdtId < 0) {
+                    emitStatus(DownLoadFileStatus.DOWNLOAD_STATE_ERROR, 0, 0, 0, dstFile, dstUri)
+                    errorEmitted = true
+                    return@launch
+                }
+
+                // ---- 2. 发 FILE_NAME ----
+                val srcFileArray = srcFile.toByteArray()
+                sendRDTCommand[0] = RDCTRLDEFs.RDT_COMMAND_FILE_NAME
+                val copyLen = minOf(srcFileArray.size, STRUCT_SIZE - 1)
+                System.arraycopy(srcFileArray, 0, sendRDTCommand, 1, copyLen)
+                var ret = RDTAPIs.RDT_Write(rdtId, sendRDTCommand, STRUCT_SIZE)
+                d("send FILE_NAME srcFile=$srcFile ret=$ret")
+                if (ret < 0 || !isRunning || !isActive) {
+                    emitStatus(DownLoadFileStatus.DOWNLOAD_STATE_ERROR, 0, 0, 0, dstFile, dstUri)
+                    errorEmitted = true
+                    return@launch
+                }
+
+                // ---- 3. 读 FILE_SIZE ----
+                ret = RDTAPIs.RDT_Read(rdtId, recvBuf, RECVBUF_SIZE, DOWNLOAD_WAIT_TIME)
+                d("recv FILE_SIZE ret=$ret")
+                if (ret < 0 || !isRunning || !isActive) {
+                    emitStatus(DownLoadFileStatus.DOWNLOAD_STATE_ERROR, 0, 0, 0, dstFile, dstUri)
+                    errorEmitted = true
+                    return@launch
+                }
+                System.arraycopy(recvBuf, 0, recvRDTCommand, 0, STRUCT_SIZE)
+                if (recvRDTCommand[0] != RDCTRLDEFs.RDT_COMMAND_FILE_SIZE) {
+                    d("recv cmd mismatch, abort")
+                    emitStatus(DownLoadFileStatus.DOWNLOAD_STATE_ERROR, 0, 0, 0, dstFile, dstUri)
+                    errorEmitted = true
+                    return@launch
+                }
+
+                total = parseFileSize(recvRDTCommand)
+                d("parseFileSize total=$total")
+                if (total <= 0) {
+                    emitStatus(DownLoadFileStatus.DOWNLOAD_STATE_ERROR, 0, 0, 0, dstFile, dstUri)
+                    errorEmitted = true
+                    return@launch
+                }
+
+                // ---- 4. 发 FILE_START ----
+                val startArray = RDCTRLDEFs.parseContent(
+                    RDCTRLDEFs.RDT_COMMAND_FILE_START,
+                    "Start".toByteArray()
+                )
+                ret = RDTAPIs.RDT_Write(rdtId, startArray, STRUCT_SIZE)
+                d("send FILE_START ret=$ret")
+                if (ret < 0 || !isRunning || !isActive) {
+                    emitStatus(DownLoadFileStatus.DOWNLOAD_STATE_ERROR, total, 0, 0, dstFile, dstUri)
+                    errorEmitted = true
+                    return@launch
+                }
+
+                if (RDTAPIs.RDT_Status_Check(rdtId, St_RDT_Status()) < 0 ||
+                    !isRunning || !isActive
+                ) {
+                    d("RDT_Status_Check failed, abort")
+                    emitStatus(DownLoadFileStatus.DOWNLOAD_STATE_ERROR, total, 0, 0, dstFile, dstUri)
+                    errorEmitted = true
+                    return@launch
+                }
+
+                // ---- 5. 循环收数据写文件 ----
+                val out = outputFactory()
+                if (out == null) {
+                    d("outputFactory null, abort")
+                    emitStatus(DownLoadFileStatus.DOWNLOAD_STATE_ERROR, total, 0, 0, dstFile, dstUri)
+                    errorEmitted = true
+                    return@launch
+                }
+                out.use { fos ->
+                    emitStatus(DownLoadFileStatus.DOWNLOAD_STATE_START, total, 0, 0, dstFile, dstUri)
+                    var lastEmittedProgress = 0
+                    var consecutiveTimeout = 0
+                    while (isRunning && isActive && readTotal < total) {
+                        val want = minOf(total - readTotal, RECVBUF_SIZE.toLong()).toInt()
+                        ret = RDTAPIs.RDT_Read(rdtId, recvBuf, want, DOWNLOAD_WAIT_TIME)
+
+                        if (ret == RDTAPIs.RDT_ER_TIMEOUT) {
+                            consecutiveTimeout++
+                            if (consecutiveTimeout >= MAX_CONSECUTIVE_TIMEOUT) {
+                                d("RDT_Read timeout x$consecutiveTimeout, abort")
+                                break
+                            }
+                            continue
+                        }
+                        if (ret < 0) {
+                            d("RDT_Read failed ret=$ret, abort")
+                            break
+                        }
+                        consecutiveTimeout = 0
+                        readTotal += ret
+                        fos.write(recvBuf, 0, ret)
+
+                        val progress = progressOf(readTotal, total)
+                        if (progress - lastEmittedProgress >= PROGRESS_STEP || progress >= 100) {
+                            lastEmittedProgress = progress
+                            emitStatus(
+                                DownLoadFileStatus.DOWNLOAD_STATE_SENDING,
+                                total, readTotal, progress,
+                                dstFile, dstUri
+                            )
+                        }
+                    }
+
+                    // ---- 6. 发 FILE_STOP ----
+                    val stopArray = RDCTRLDEFs.parseContent(
+                        RDCTRLDEFs.RDT_COMMAND_FILE_STOP,
+                        "Stop".toByteArray()
+                    )
+                    d("send FILE_STOP")
+                    runCatching { RDTAPIs.RDT_Write(rdtId, stopArray, STRUCT_SIZE) }
+                }
+
+                // ---- 7. 最终状态 ----
+                if (isActive) {
+                    if (isRunning && readTotal >= total) {
+                        emitStatus(
+                            DownLoadFileStatus.DOWNLOAD_STATE_FINISH,
+                            total, readTotal, 100, dstFile, dstUri
+                        )
+                    } else if (!isRunning) {
+                        emitStatus(
+                            DownLoadFileStatus.DOWNLOAD_STATE_CANCEL,
+                            total, readTotal, progressOf(readTotal, total), dstFile, dstUri
+                        )
+                    } else {
+                        emitStatus(
+                            DownLoadFileStatus.DOWNLOAD_STATE_ERROR,
+                            total, readTotal, progressOf(readTotal, total), dstFile, dstUri
+                        )
+                        errorEmitted = true
+                    }
+                }
+            } catch (e: CancellationException) {
+                d("down cancelled")
+                throw e
+            } catch (e: Exception) {
+                e("down file error=${e.message}")
+                if (!errorEmitted) {
+                    emitStatus(
+                        DownLoadFileStatus.DOWNLOAD_STATE_ERROR,
+                        total, readTotal, progressOf(readTotal, total), dstFile, dstUri
+                    )
+                    errorEmitted = true
+                }
+            } finally {
+                d("finally: rdtId=$rdtId, readTotal=$readTotal, total=$total")
+                if (rdtId >= 0) {
+                    delay(100)
+                    runCatching { RDTAPIs.RDT_Destroy(rdtId) }
+                    d("RDT_Destroy rdtId=$rdtId")
+                }
+                this@DownFileJob.srcFile = null
+                this@DownFileJob.dstFile = null
+                this@DownFileJob.dstUri = null
+                isRunning = false
+                if (isActive) {
+                    emitStatus(
+                        DownLoadFileStatus.DOWNLOAD_STATE_CLOSED,
+                        total, readTotal, progressOf(readTotal, total), dstFile, dstUri
+                    )
+                }
+            }
+        }
+    }
+
+    private fun parseFileSize(cmd: ByteArray): Long {
+        val sizeArray = ByteArray(8)
+        System.arraycopy(cmd, 1, sizeArray, 0, 8)
+        val str = sizeArray.getUtfString()
+        return str.toLongOrNull() ?: 0L
+    }
 
     fun stop() {
         isRunning = false
+        scope?.cancel()
+        scope = null
+        runJob = null
+        d("down stop---------")
     }
 
-    private fun d(msg: String) {
-        Liotc.d(TAG, "$msg   uid[${avChannel?.uid}]")
+    private fun isConnected(): Boolean {
+        val ch = avChannel ?: return false
+        return ch.SID >= 0 && ch.mAvIndex >= 0 && ch.SID != IOTC_CONNECT_ING
     }
 
-    private fun i(msg: String) {
-        Liotc.i(TAG, "$msg   uid[${avChannel?.uid}]")
-    }
-
-    private fun e(msg: String) {
-        Liotc.e(TAG, "$msg   uid[${avChannel?.uid}]")
-    }
-}
-
-fun ByteArray.getString(): String {
-    val sb = StringBuilder()
-    run outSide@{
-        forEach {
-            if (it.toInt() == 0) {
-                return@outSide
-            }
-            sb.append(it.toInt().toChar())
+    private fun emitStatus(
+        status: DownLoadFileStatus,
+        total: Long,
+        downloadTotal: Long,
+        progress: Int,
+        dstFile: String?,
+        dstUri: Uri?
+    ) {
+        mainHandler.post {
+            iavChannelStatus?.onAVChanneldownloadFileStatus(
+                status,
+                total.toInt(),
+                downloadTotal.toInt(),
+                progress,
+                dstFile,
+                dstUri
+            )
         }
     }
-    return sb.toString() ?: ""
+
+    private fun progressOf(done: Long, total: Long): Int =
+        if (total > 0) ((done * 100) / total).toInt().coerceIn(0, 100) else 0
+
+    private fun d(msg: String) = Liotc.d(TAG, "$msg   uid[${avChannel?.uid}]")
+    private fun i(msg: String) = Liotc.i(TAG, "$msg   uid[${avChannel?.uid}]")
+    private fun e(msg: String) = Liotc.e(TAG, "$msg   uid[${avChannel?.uid}]")
 }
 
-fun ByteArray.getUtfString(): String {
-    val sb = StringBuilder()
-    var size = 0
-    run outside@{
-        this.forEachIndexed { index, byte ->
-            if (byte.toInt() == 0x0) {
-                size = index
-                return@outside
-            }
-            sb.append(byte.toInt().toChar())
+// ---------------------------------------------------------------------------
+// 字节数组工具
+// ---------------------------------------------------------------------------
+
+fun ByteArray.getUtfString(emptyIfNoTerminator: Boolean = false): String {
+    var size = -1
+    for (i in indices) {
+        if (this[i].toInt() == 0) {
+            size = i
+            break
         }
     }
-    if (size == 0) {
-        return String(this)
+    if (size < 0) {
+        return if (emptyIfNoTerminator) {
+            ""
+        } else {
+            try {
+                String(this, Charsets.UTF_8).nonValidXMLCharacters()
+            } catch (e: Exception) {
+                e.printStackTrace()
+                ""
+            }
+        }
     }
+    if (size == 0) return ""
     return try {
-        val value = String(this, 0, size, Charsets.UTF_8)
-        value.nonValidXMLCharacters()
+        String(this, 0, size, Charsets.UTF_8).nonValidXMLCharacters()
     } catch (e: Exception) {
         e.printStackTrace()
-        sb.toString()
+        ""
     }
 }
 
-fun ByteArray.getUtfString2(): String {
-    val sb = StringBuilder()
-    var size = 0
-    run outside@{
-        this.forEachIndexed { index, byte ->
-            if (byte.toInt() == 0x0) {
-                size = index
-                return@outside
-            }
-            sb.append(byte.toInt().toChar())
-        }
-    }
-    if (size == 0) {
-        return ""
-    }
-    return try {
-        val value = String(this, 0, size, Charsets.UTF_8)
-        value.nonValidXMLCharacters()
-    } catch (e: Exception) {
-        e.printStackTrace()
-        sb.toString()
-    }
-}
+@Deprecated(
+    message = "Use getUtfString(emptyIfNoTerminator = true)",
+    replaceWith = ReplaceWith("getUtfString(true)")
+)
+fun ByteArray.getUtfString2(): String = getUtfString(emptyIfNoTerminator = true)
 
-/**去除无效字符串*/
+@Deprecated(
+    message = "Use getUtfString()",
+    replaceWith = ReplaceWith("getUtfString()")
+)
+fun ByteArray.getString(): String = getUtfString()
+
 fun String?.nonValidXMLCharacters(): String {
     if (this.isNullOrEmpty()) return ""
-    val sb = StringBuilder()
-    this.forEach { current ->
-        // here; it should not happen.
-        if (current.toInt() == 0x9
-            || current.toInt() == 0xA
-            || current.toInt() == 0xD
-            || current.toInt() in 0x20..0xD7FF
-            || current.toInt() in 0xE000..0xFFFD
-            || current.toInt() in 0x10000..0x10FFFF
+    val sb = StringBuilder(length)
+    this.forEach { c ->
+        val code = c.code
+        if (code == 0x9 || code == 0xA || code == 0xD ||
+            code in 0x20..0xD7FF ||
+            code in 0xE000..0xFFFD
         ) {
-            sb.append(current)
+            sb.append(c)
         }
     }
     return sb.toString()

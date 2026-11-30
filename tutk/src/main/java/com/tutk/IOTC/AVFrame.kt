@@ -105,6 +105,13 @@ class AVFrame(
 
     var deviceCurrentTime = 0L//设备当前时间，in milliseconds.
 
+    /**
+     * 本帧在本地收到时的单调时钟时间（SystemClock.uptimeMillis）。
+     * 用于把“设备时间戳进度”锚定到“帧到达时刻”，
+     * 避免解码/排队耗时被永久算进 A/V 同步基准里。
+     */
+    var recvLocalTime = 0L
+
     var videoWidth = 0
     var videoHeight = 0
 

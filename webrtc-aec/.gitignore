@@ -1,0 +1,11 @@
+build*/
+build-*/
+.cache/
+compile_commands.json
+*.so
+*.a
+
+# webrtc-audio-processing 源码与交叉编译产物（按需提交或走子模块）
+third_party/webrtc-audio-processing/
+third_party/build-ap-*/
+third_party/install-*/

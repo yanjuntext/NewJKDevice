@@ -57,8 +57,17 @@ class AVChannel(
     var IOCtrlQueue: IOCtrlQueue? = IOCtrlQueue(IOCtrlQueueType.COMMON_IO_CMD_QUENE)
     var IOCtrlFastQueue: IOCtrlQueue? = IOCtrlQueue(IOCtrlQueueType.FAST_MOVE_CMD_QUENE)
     var IOCtrlJsonQueue: IOCtrlJsonQueue? = IOCtrlJsonQueue()
-    var VideoFrameQueue: AVFrameQueue? = AVFrameQueue()
+    // 直播视频队列水位：30 帧高水位（≈1.2s@25fps），积压超过即丢到 10 帧
+    var VideoFrameQueue: AVFrameQueue? = AVFrameQueue(maxSize = 30, lowSize = 10)
     var AudioFrameQueue: AVFrameQueue? = AVFrameQueue()
+
+    /**
+     * 追帧标记：解码线程发现画面落后时置 true，
+     * 由接收线程（唯一持有 avIndex 的线程）执行
+     * avClientCleanVideoBuf + 511 请求 I 帧。
+     */
+    @Volatile
+    var requestCatchUp = false
 
     var lastFrame: Bitmap? = null
 
@@ -66,8 +75,15 @@ class AVChannel(
 
 
 
+    // 统计字段：接收线程 / 音频协程写入，video 与 UI 线程读取，
+    // 加 @Volatile 避免读到过期的累计值导致码率跳变
+    @Volatile
     var videoFPS = 0
+
+    @Volatile
     var videoBPS = 0
+
+    @Volatile
     var audioBPS = 0
 
 
@@ -202,6 +218,10 @@ class AVChannel(
     internal fun stopShow() {
         mRecvVideoJob?.stop()
         mDecVideoJob?.stop()
+        mRecvVideoJob = null
+        mDecVideoJob = null
+        // stop 之后统一清队列，避免旧实例 cleanup 与新实例竞争
+        VideoFrameQueue?.removeAll()
         playMode = PlayMode.PLAY_LIVE
     }
 

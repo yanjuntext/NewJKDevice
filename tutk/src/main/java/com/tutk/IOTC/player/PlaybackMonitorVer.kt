@@ -25,6 +25,7 @@ import androidx.lifecycle.OnLifecycleEvent
 import com.tutk.IOTC.AVAPIs
 import com.tutk.IOTC.AVIOCTRLDEFs
 import com.tutk.IOTC.Camera
+import com.tutk.IOTC.FrameBitmapPool
 import com.tutk.IOTC.Liotc
 import com.tutk.IOTC.listener.*
 import com.tutk.IOTC.status.PlayMode
@@ -1114,9 +1115,29 @@ class PlaybackMonitorVer @JvmOverloads constructor(
         mMonitorThread?.stopThread()
 
         mRenderJob?.cancel()
+        // 归还最后一帧到复用池
+        swapFrame(null)
     }
 
     override fun receiveFrameData(camera: Camera?, avChannel: Int, bmp: Bitmap?) {
+    }
+
+    /** 替换当前帧，并把旧帧归还复用池 */
+    private fun swapFrame(bmp: Bitmap?) {
+        val holder = mSurHolder
+        if (holder != null) {
+            synchronized(holder) { recycleAndReplaceFrame(bmp) }
+        } else {
+            recycleAndReplaceFrame(bmp)
+        }
+    }
+
+    private fun recycleAndReplaceFrame(bmp: Bitmap?) {
+        val old = mLastFrame
+        mLastFrame = bmp
+        if (old != null && old !== bmp) {
+            FrameBitmapPool.recycle(old)
+        }
     }
 
     override fun receiveFrameData(camera: Camera?, avChannel: Int, bmp: Bitmap?, time: Long) {
@@ -1129,7 +1150,7 @@ class PlaybackMonitorVer @JvmOverloads constructor(
                 "receiveFrameData success [$avChannel],[$mAvChannel],[${bmp == null}]"
             )
 
-            mLastFrame = bmp
+            swapFrame(bmp)
 
             if (mRenderJob == null || mRenderJob?.isActive != true || !isRunning) {
                 Liotc.d("Monitor", "restart render job")
@@ -1385,12 +1406,19 @@ class PlaybackMonitorVer @JvmOverloads constructor(
     override fun receiveChannelInfo(camera: Camera?, avChannel: Int, resultCode: Int) {
     }
 
-    //拍照
-    fun takePhoto() = mLastFrame
+    //拍照：返回副本，内部帧来自复用池，会被后续帧覆盖
+    fun takePhoto(): Bitmap? = snapshotLastFrame()
+
+    /** 在绘制锁内拷出当前帧，避免与解码线程复用像素冲突 */
+    private fun snapshotLastFrame(): Bitmap? {
+        val holder = mSurHolder
+        val frame = if (holder != null) synchronized(holder) { mLastFrame } else mLastFrame
+        return frame?.takeIf { !it.isRecycled }?.copy(Bitmap.Config.ARGB_8888, false)
+    }
 
     //拍照并保存到文件
     fun takePhoto(path: String, name: String): File? {
-        val bitmap = mLastFrame ?: return null
+        val bitmap = snapshotLastFrame() ?: return null
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
             //读写权限
             if (PermissionUtil.permissionIsGranted(
@@ -1456,7 +1484,7 @@ class PlaybackMonitorVer @JvmOverloads constructor(
 
     //使用ContentResolver保存
     fun takePhotoUri(path: String, name: String, title: String?): Uri? {
-        val bitmap = mLastFrame ?: return null
+        val bitmap = snapshotLastFrame() ?: return null
 
         val contentResolver = context.contentResolver
         val value = ContentValues().apply {

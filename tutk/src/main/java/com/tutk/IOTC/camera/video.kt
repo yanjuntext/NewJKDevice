@@ -3,32 +3,225 @@ package com.tutk.IOTC.camera
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.media.MediaFormat
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import com.decoder.util.DecMpeg4
-import com.jkapp.android.media.VideoDecoder
-import com.qxt.yuv420.LibyuvUtils
 import com.tutk.IOTC.*
 import com.tutk.IOTC.listener.OnResultCallback
 import com.tutk.IOTC.status.PlayMode
 import com.tutk.IOTC.status.RecordStatus
+import com.video.decode.MultiDeviceDecoder
 import kotlinx.coroutines.*
-import kotlinx.coroutines.flow.catch
-import kotlinx.coroutines.flow.flow
-import kotlinx.coroutines.flow.flowOn
 import java.lang.ref.WeakReference
 import java.nio.ByteBuffer
 
+// ===========================================================================
+// 日志开关 & 追帧阈值
+// ===========================================================================
+
+fun initVideoDebug(debug: Boolean){
+    VIDEO_DEBUG = debug
+}
+
 /**
- * @Author: wangyj
- * @CreateDate: 2021/11/20
- * @Description: 视频处理类相关
+ * 直播链路日志总开关。
+ * 直接走 android.util.Log，不依赖 Liotc.setDebugLog（默认关闭）。
  */
+internal var VIDEO_DEBUG = true
 
+private const val LOG_TAG = "JKVideo"
 
-private fun Int.dp() = 10
+internal fun vLog(tag: String, msg: String) {
+    if (VIDEO_DEBUG) Log.d(LOG_TAG, "$tag: $msg")
+}
 
-/**视频数据*/
+internal fun vErr(tag: String, msg: String) {
+    if (VIDEO_DEBUG) Log.e(LOG_TAG, "$tag: $msg")
+}
+
+/** 追帧阈值：应用内队列积压超过该帧数就跳到最新 I 帧（约 400ms @15fps） */
+internal const val MAX_VIDEO_BACKLOG_FRAMES = 6
+
+/**
+ * 落后阈值：sleepTime 为「预期播放时刻 - 当前时刻」，负得越多说明越落后。
+ * 仅用于日志判定与调试，节奏控制本身不再依赖绝对基准。
+ */
+internal const val LAG_THRESHOLD_MS = 200L
+
+/**
+ * 单帧允许的最大等待时间。
+ * 计算出的 sleepTime 可能是几百毫秒甚至更多（时间戳抖动、清缓存后重新对齐），
+ * 一旦原样 delay，解码吞吐会直接塌到 1~2fps，队列随即积压并无法恢复。
+ * 直播场景宁可丢一点点节奏，也不能让单帧阻塞这么久。
+ */
+internal const val MAX_FRAME_SLEEP_MS = 120L
+
+/** 设备时间戳跳变阈值：超过该值的帧间隔不再作为节奏参考（可能是校时/回绕） */
+internal const val MAX_FRAME_TS_JUMP_MS = 2000L
+
+/** 等待 I 帧的最长时间，超时后恢复解码（宁可花屏一帧，也不要画面永久定格） */
+internal const val MAX_WAIT_IFRAME_MS = 2000L
+
+/**
+ * 绝对延迟追帧阈值。
+ *
+ * 增量式节奏只能保证「画面播放平滑」，它无法感知「整体已经晚了多久」：
+ * 若设备端 / SDK 侧把数据攒了 2s 才吐出来，帧间隔依然均匀，
+ * sleepTime 依然是 0，画面就会一直停留在 2s 前，永远追不回来。
+ *
+ * 用每帧独立的 offset（到达时刻 - 设备时间戳）与滑动窗口基线比较，
+ * 超出该阈值说明链路已经积压。
+ *
+ * 阈值取 1500ms 而不是几百毫秒：追帧的代价是给设备发 511，
+ * 设备会重新编码 I 帧并停推 2~3s（实测 bps 从 900 掉到 300 再爆到 2400），
+ * 用 2~3s 卡顿去换 900ms 延迟是净亏，只有延迟明显更大时才值得。
+ */
+internal const val SDK_LAG_CATCHUP_MS = 1500L
+
+/**
+ * 延迟超阈值需要持续多久才真正追帧。
+ * 单帧晚到（网络抖动、一次重传）会让 offset 瞬时抬高几百毫秒，
+ * 但下一个 RTT 内就自然恢复，此时惊动设备反而把短暂抖动放大成数秒卡顿。
+ */
+internal const val ARR_CATCHUP_SUSTAIN_MS = 1000L
+
+/** 绝对延迟基线的滑动窗口：窗口内取 offset 最小值，避免单次异常样本永久污染基线 */
+internal const val ARR_BASELINE_WINDOW_MS = 10_000L
+
+/**
+ * 追帧冷却时间。
+ * 每次追帧都要向设备请求一个 I 帧，设备侧会重新编码，代价是码率尖峰 + 一次画面重建；
+ * 若没有冷却，延迟指标一旦抖动就会连续发 511，反而把画面拖成「一直重建」。
+ */
+internal const val ARR_CATCHUP_COOLDOWN_MS = 20_000L
+
+/**
+ * 请求 I 帧 + 清 SDK 缓存的最小间隔。
+ * 每请求一次 I 帧都会带来一次码率尖峰和一次画面重建，
+ * 太频繁（2s 一次）会让画面持续处于「重建 → 卡顿 → 重建」的状态。
+ */
+internal const val CATCH_UP_MIN_INTERVAL_MS = 3000L
+
+/** 周期性落后检查间隔 */
+internal const val LAG_CHECK_INTERVAL_MS = 10_000L
+
+/** 连续解码失败多少次后重建解码器（用于兜底分辨率/画质切换） */
+internal const val MAX_DECODE_FAIL_BEFORE_RECREATE = 3
+
+// ===========================================================================
+// 主线程视频回调分发器
+// ===========================================================================
+
+internal class MainThreadVideoDispatcher(
+    listener: IAVChannelListener?,
+    private val frameThrottleMs: Long = 0L
+) {
+    private val handler = Handler(Looper.getMainLooper())
+    private val listenerRef = WeakReference(listener)
+    private val lock = Any()
+
+    private var pendingBitmap: Bitmap? = null
+    private var pendingDeviceTime: Long = 0L
+    private var pendingChannel: Int = -1
+    private var frameScheduled = false
+    private var lastFramePostAt = 0L
+    private var frameScheduledAt = 0L
+
+    private val frameRunnable = Runnable {
+        val bmp: Bitmap?
+        val time: Long
+        val ch: Int
+        synchronized(lock) {
+            frameScheduled = false
+            bmp = pendingBitmap
+            time = pendingDeviceTime
+            ch = pendingChannel
+            pendingBitmap = null
+        }
+        if (bmp != null) {
+            lastFramePostAt = SystemClock.uptimeMillis()
+            val l = listenerRef.get() ?: return@Runnable
+            l.onAVChannelReceiverFrameData(ch, bmp)
+            l.onAVChannelReceiverFrameData(ch, bmp, time)
+        }
+    }
+
+    fun postFrameData(channel: Int, bitmap: Bitmap?, deviceTime: Long) {
+        if (bitmap == null) return
+        synchronized(lock) {
+            // 还没交给下游就被新帧顶掉的旧帧：没有人再显示它，直接归还复用池
+            val replaced = pendingBitmap
+            pendingBitmap = bitmap
+            pendingDeviceTime = deviceTime
+            pendingChannel = channel
+            if (replaced != null && replaced !== bitmap) {
+                FrameBitmapPool.recycle(replaced)
+            }
+
+            val now = SystemClock.uptimeMillis()
+            // 超时兜底：卡住超过 500ms 强制重置
+            if (frameScheduled && now - frameScheduledAt > 500L) {
+                Liotc.e(
+                    "Dispatcher",
+                    "frameScheduled stuck ${now - frameScheduledAt}ms, force reset"
+                )
+                handler.removeCallbacks(frameRunnable)
+                frameScheduled = false
+            }
+            if (frameScheduled) return
+
+            val posted = if (frameThrottleMs > 0 && now - lastFramePostAt < frameThrottleMs) {
+                handler.postDelayed(frameRunnable, frameThrottleMs - (now - lastFramePostAt))
+            } else {
+                handler.post(frameRunnable)
+            }
+            frameScheduled = posted
+            if (posted) frameScheduledAt = now
+        }
+    }
+
+    fun postFrameInfo(
+        channel: Int,
+        bitRate: Int,
+        frameRate: Int,
+        onlineNm: Int,
+        frameCount: Int,
+        incompleteFrameCount: Int
+    ) {
+        handler.post {
+            listenerRef.get()?.onAVChannelReceiverFrameInfo(
+                channel, bitRate, frameRate, onlineNm, frameCount, incompleteFrameCount
+            )
+        }
+    }
+
+    fun postFrameDataTime(deviceTime: Long) {
+        handler.post { listenerRef.get()?.onAVChannelReceiverFrameDataTime(deviceTime) }
+    }
+
+    fun postExtraInfo(channel: Int, type: Int, value: Int, extra: Int) {
+        handler.post {
+            listenerRef.get()?.onAVChannelReceiveExtraInfo(channel, type, value, extra)
+        }
+    }
+
+    fun release() {
+        synchronized(lock) {
+            handler.removeCallbacksAndMessages(null)
+            FrameBitmapPool.recycle(pendingBitmap)
+            pendingBitmap = null
+            frameScheduled = false
+            pendingChannel = -1
+        }
+    }
+}
+
+// ===========================================================================
+// 视频数据
+// ===========================================================================
+
 data class RecvVideoInfo(
     val eventType: Int,
     val recvFrame: Int = 0,
@@ -40,55 +233,56 @@ data class RecvVideoInfo(
     val incompleteFrameCount: Int = 0,
     val bitmap: Bitmap? = null,
     val deviceTime: Long = 0L,
+)
 
-    )
+// ===========================================================================
+// 视频数据接收
+// ===========================================================================
 
-/**视频数据接收*/
+/**
+ * 视频数据接收 Job。
+ *
+ * 修复点（相对上一版）：
+ * - 新增 [isWaitFirstIFrame]：首帧必须是 I 帧才入队，非 I 帧直接丢弃。
+ *   这保证 [DecodeVideoJob] 拿到的第一帧一定是 I 帧，避免首帧 P 帧送 native
+ *   导致“前几秒黑屏”。
+ * - 其余保持 scope + MainThreadVideoDispatcher 结构。
+ */
 class RecvVideoJob(
     val avChannel: AVChannel?,
-    var isRunning: Boolean = false,
-    var iavChannelStatus: IAVChannelListener?
+    @Volatile var isRunning: Boolean = false,
+    iavChannelStatus: IAVChannelListener?
 ) {
 
     private val TAG = "RecvVideoJob"
-    private var runJob: Job? = null
 
+    private val dispatcher = MainThreadVideoDispatcher(iavChannelStatus)
+
+    @Volatile
     private var mSID = -1
 
-
     private var mNoFramIndex = 0
-
     private var isFirstIFrame = true
-
     private var isFirstRecording = false
 
+    /** 首帧 I 帧过滤：true 时只放行 I 帧入队，P 帧丢弃 */
+    private var isWaitFirstIFrame = true
+
+    @Volatile
     private var isChangeVideoQuality = false
 
+    private var scope: CoroutineScope? = null
+    private var runJob: Job? = null
 
     fun setSid(sid: Int) {
         mSID = sid
     }
 
-    private fun isActive() = runJob?.isActive == true
-
     private fun getAvIndex() = avChannel?.mAvIndex ?: -1
 
-    private fun getFrameInfo(online: Int, frameCount: Int, nIncompleteFrmCount: Int) =
-        RecvVideoInfo(
-            -1, bitRate = ((avChannel?.audioBPS ?: 0) + (avChannel?.videoBPS ?: 0)) * 8 / 1024,
-            frameRate = avChannel?.videoFPS ?: 0,
-            onlineNm = online, frameCount = frameCount, incompleteFrameCount = nIncompleteFrmCount
-        )
-
-    private fun getFrameBitmapInfo(bmp: Bitmap?, deviceTime: Long) =
-        RecvVideoInfo(-2, bitmap = bmp, deviceTime = deviceTime)
-
-    private fun getFrameTimeInfo(deviceTime: Long) =
-        RecvVideoInfo(-3, deviceTime = deviceTime)
-
     private fun requestIFrame() {
-        if (isRunning && isActive() && getAvIndex() >= 0) {
-            d(TAG, "发送511命令")
+        if (isRunning && getAvIndex() >= 0) {
+            d("发送511命令")
             avChannel?.IOCtrlQueue?.Enqueue(
                 getAvIndex(),
                 511,
@@ -99,443 +293,444 @@ class RecvVideoJob(
 
     fun start() {
         isRunning = true
-        if (isActive()) {
-            d(TAG, "RecvVideoJob is Running,not rerun")
+        d("RecvVideoJob start-----0000")
+        if (runJob?.isActive == true) {
+            d("RecvVideoJob is Running,not rerun")
             return
         }
+        d("RecvVideoJob start-----111111")
         isChangeVideoQuality = false
-        runJob = GlobalScope.launch(Dispatchers.Main) {
-            flow {
-                avChannel?.refreshSid()
-                while (isRunning && isActive && (mSID < 0 || getAvIndex() < 0 || mSID == IOTC_CONNECT_ING)) {
-                    avChannel?.refreshSid()
-                    delay(100)
-                }
 
-                isFirstIFrame = true
+        val newScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        scope = newScope
+        runJob = newScope.launch {
+            try {
+                d("RecvVideoJob start-----22222")
+                receiveLoop()
+            } catch (e: CancellationException) {
+                d("recv cancelled")
+            } catch (e: Exception) {
+                e("recv loop crashed", e)
+            } finally {
+                cleanup()
+            }
+        }
+    }
+
+    private suspend fun receiveLoop() {
+        avChannel?.refreshSid()
+        while (isRunning && currentCoroutineContext().isActive
+            && (mSID < 0 || getAvIndex() < 0 || mSID == IOTC_CONNECT_ING)
+        ) {
+            avChannel?.refreshSid()
+            delay(100)
+        }
+        if (!currentCoroutineContext().isActive || !isRunning) return
+
+        isFirstIFrame = true
+        isWaitFirstIFrame = true          // 重置首帧 I 帧过滤
+        avChannel?.videoBPS = 0
+
+        val buf = ByteArray(MAX_BUF_SIZE)
+        val pFrmInfoBuf = ByteArray(24)
+        val pFrmNo = IntArray(1)
+        var nCodecId = 0
+        var nFrmCount = 0
+        var nIncompleteFrmCount = 0
+        var nOnlineNumber = 0
+        var nPrevFrmNo: Long = -1L
+        var nLastTimeStamp = System.currentTimeMillis()
+        var nLastCatchUpAt = 0L
+        var nLastFrmCountLog = 0
+        // NB 清缓存是否可用（不可用时只告警一次，之后走 IO 线程的阻塞版）
+        var cleanBufNbUnsupported = false
+
+        val outBufSize = IntArray(1)
+        val outFrmSize = IntArray(1)
+        val outFrmInfoBufSize = IntArray(1)
+
+        d("start: RecvVideoJob start")
+
+        mNoFramIndex = 0
+
+        if (isRunning && getAvIndex() >= 0) {
+            d("发送511命令")
+            avChannel?.IOCtrlQueue?.Enqueue(
+                getAvIndex(),
+                511,
+                Packet.intToByteArray_Little(0)
+            )
+        }
+
+        dispatcher.postExtraInfo(
+            avChannel?.mChannel ?: -1,
+            Camera.EXTRA_EVENT_HAD_CLEAN_VIDEOBUF,
+            0,
+            0
+        )
+
+        while (isRunning && currentCoroutineContext().isActive) {
+            avChannel?.refreshSid()
+            if (mSID < 0 || getAvIndex() < 0) {
+                delay(32)
+                continue
+            }
+
+            // ★ 追帧：解码线程判定画面落后时置位。
+            // 顺序很关键：先请求 I 帧（只是入队一条 511），再清 SDK 缓冲。
+            // avClientCleanVideoBuf（阻塞版）实测会卡住本线程 0.3~2s，
+            // 放在前面会让 I 帧请求被推迟，画面空窗被放大到 2s 以上。
+            if (avChannel?.requestCatchUp == true) {
+                avChannel?.requestCatchUp = false
+                val nowUp = SystemClock.uptimeMillis()
+                if (nowUp - nLastCatchUpAt >= CATCH_UP_MIN_INTERVAL_MS) {
+                    nLastCatchUpAt = nowUp
+                    d("catch up: request I frame + clean sdk video buf")
+                    requestIFrame()
+                    // 用 NB（non-blocking）版本，避免阻塞接收线程导致缓冲继续堆积。
+                    // 实测部分 SDK 上 NB 版直接返回 -1（等于没清）。这种情况**不要**
+                    // 降级到阻塞版：阻塞版虽然能清空 SDK 缓冲，但设备需要重新推流，
+                    // 实测会断流 4s，随后突发 31fps 把队列塞到 26 帧，
+                    // 为追 800ms 延迟付出 4s 卡顿，得不偿失。
+                    // 只靠 511 请求关键帧 + App 侧丢帧即可，SDK 里滞留的旧数据
+                    // 会被接收线程全速读掉（读速度远快于实时）。
+                    val t0 = SystemClock.uptimeMillis()
+                    val ret = runCatching {
+                        AVAPIs.avClientCleanVideoBufNB(getAvIndex())
+                    }.getOrDefault(-1)
+                    if (ret >= 0) {
+                        d("catch up done: cleanNB ret=$ret cost=${SystemClock.uptimeMillis() - t0}ms")
+                    } else if (!cleanBufNbUnsupported) {
+                        cleanBufNbUnsupported = true
+                        d("clean video buf NB unsupported (ret=$ret), skip cleaning (blocking version causes 4s stall)")
+                    }
+                }
+            }
+
+            if (System.currentTimeMillis() - nLastTimeStamp > 1000L) {
+                val nowMs = System.currentTimeMillis()
+                val elapsed = (nowMs - nLastTimeStamp).coerceAtLeast(1L)
+                val audioBytes = (avChannel?.audioBPS ?: 0).toLong()
+                val videoBytes = (avChannel?.videoBPS ?: 0).toLong()
+                // 按真实窗口时长折算 kbps：重连/清缓存时窗口可能被拉长到 >1s，
+                // 若固定按 1s 折算会让码率虚高。
+                val bitRate = (((audioBytes + videoBytes) * 8L) / elapsed).toInt()
+                nLastTimeStamp = nowMs
+                dispatcher.postFrameInfo(
+                    avChannel?.mChannel ?: -1,
+                    bitRate,
+                    avChannel?.videoFPS ?: 0,
+                    nOnlineNumber,
+                    nFrmCount,
+                    nIncompleteFrmCount
+                )
+                d(
+                    "recv fps=${nFrmCount - nLastFrmCountLog}" +
+                            " queue=${avChannel?.VideoFrameQueue?.mSize}" +
+                            " incomplete=$nIncompleteFrmCount online=$nOnlineNumber" +
+                            " codec=$nCodecId bps=$bitRate"
+                )
+                nLastFrmCountLog = nFrmCount
+                avChannel?.videoFPS = 0
                 avChannel?.videoBPS = 0
-                val buf = ByteArray(MAX_BUF_SIZE)
-                val pFrmInfoBuf = ByteArray(24)
-                val pFrmNo = IntArray(1)
-                var nCodecId = 0
-                var nReadSize = 0
-                var nFrmCount = 0
-                var nIncompleteFrmCount = 0
-                var nOnlineNumber = 0
-                var nPrevFrmNo: Long = 0xFFFFFFFL
-                var nLastTimeStamp = System.currentTimeMillis()
-                var nFlow_total_frame_count = 0
-                var nFlow_total_expected_frame_size = 0
-                var nFlow_total_actual_frame_size = 0
+                // audioBPS 由音频协程累加，必须一起清零，
+                // 否则它只是“开播以来的累计字节”，会让码率越算越大
+                avChannel?.audioBPS = 0
+            }
 
-                val outBufSize = IntArray(1)
-                val outFrmSize = IntArray(1)
-                val outFrmInfoBufSize = IntArray(1)
+            val nReadSize = AVAPIs.avRecvFrameData2(
+                getAvIndex(), buf, buf.size, outBufSize, outFrmSize, pFrmInfoBuf,
+                pFrmInfoBuf.size, outFrmInfoBufSize, pFrmNo
+            )
+            when {
+                nReadSize >= 0 -> {
+                    avChannel?.videoBPS = (avChannel?.videoBPS ?: 0) + outBufSize[0]
+                    nFrmCount++
 
-                d(TAG, "start: RecvVideoJob start")
-                if (mSID >= 0 && getAvIndex() >= 0) {
-                    d(TAG, "start: RecvVideoJob clean buf 1")
-//                    AVAPIs.avClientCleanBuf(getAvIndex())
-                    d(TAG, "start: RecvVideoJob clean buf 2")
-//                    AVAPIs.avClientCleanLocalBuf(getAvIndex())
-//                    AVAPIs.avClientCleanLocalVideoBuf(getAvIndex())
-                }
-                d(TAG, "start: RecvVideoJob clean remove all 1")
+                    val framData = ByteArray(nReadSize)
+                    System.arraycopy(buf, 0, framData, 0, nReadSize)
 
-//                avChannel?.VideoFrameQueue?.removeAll()
-                d(TAG, "start: RecvVideoJob clean remove all 2")
-
-                mNoFramIndex = 0
-
-                if (isRunning && isActive && getAvIndex() >= 0) {
-                    d(TAG, "发送511命令")
-                    avChannel?.IOCtrlQueue?.Enqueue(
-                        getAvIndex(),
-                        511,
-                        Packet.intToByteArray_Little(0)
+                    val fram = AVFrame(
+                        pFrmNo[0].toLong(),
+                        AVFrame.FRM_STATE_COMPLETE,
+                        pFrmInfoBuf,
+                        framData,
+                        nReadSize,
+                        avChannel?.playMode?.value ?: PlayMode.PLAY_LIVE.value
                     )
-                }
-                var lastIFrameSize = -1
-                //发送过511命令之后再通知上层清楚命令，优先保证视频获取
-                emit(RecvVideoInfo(Camera.EXTRA_EVENT_HAD_CLEAN_VIDEOBUF))
-                while (isRunning) {
-                    avChannel?.refreshSid()
-                    if (mSID >= 0 && getAvIndex() >= 0) {
-//                        if (isChangeVideoQuality) {
-//                            Liotc.d("AvChannel", "changeQualityStopDecoderVideo: remove all frame ")
-//                            avChannel?.VideoFrameQueue?.removeAll()
-//                            avChannel?.IOCtrlQueue?.Enqueue(
-//                                getAvIndex(),
-//                                511,
-//                                Packet.intToByteArray_Little(0)
-//                            )
-//
-//                            isChangeVideoQuality = false
-//                            continue
-//                        }
-                        if (System.currentTimeMillis() - nLastTimeStamp > 1000L) {
-                            nLastTimeStamp = System.currentTimeMillis()
-                            emit(
-                                getFrameInfo(
-                                    online = nOnlineNumber,
-                                    frameCount = nFrmCount,
-                                    nIncompleteFrmCount
-                                )
-                            )
-                            avChannel?.videoFPS = 0
-                            avChannel?.videoBPS = 0
+                    fram.recvLocalTime = SystemClock.uptimeMillis()
+                    dispatcher.postFrameDataTime(fram.deviceCurrentTime)
+                    avChannel?.codeId = fram.codec_id.toInt()
+                    nCodecId = fram.codec_id.toInt()
+
+                    if (!fram.isIFrame() && LocalRecordHelper.recording
+                        && !isFirstRecording && nCodecId != AVFrame.MEDIA_CODEC_VIDEO_MJPEG
+                    ) {
+                        isFirstRecording = true
+                        requestIFrame()
+                    }
+                    if (nCodecId == AVFrame.MEDIA_CODEC_VIDEO_MJPEG
+                        && !isFirstRecording && LocalRecordHelper.recording
+                    ) {
+                        isFirstIFrame = true
+                    }
+
+                    if ((fram.isIFrame() || nCodecId == AVFrame.MEDIA_CODEC_VIDEO_MJPEG)
+                        && LocalRecordHelper.recording
+                    ) {
+                        if (LocalRecordHelper.isRecordingOwner(avChannel)) {
+                            LocalRecordHelper.setParseBuffer(fram.frmData)
+                            LocalRecordHelper.canRecording = true
+                        }
+                    }
+
+                    if (!LocalRecordHelper.recording) {
+                        isFirstRecording = false
+                    }
+
+                    nOnlineNumber = fram.onlineNum.toInt()
+
+                    val currFrmNo = pFrmNo[0].toLong()
+
+                    when (nCodecId) {
+                        AVFrame.MEDIA_CODEC_VIDEO_H264,
+                        AVFrame.MEDIA_CODEC_VIDEO_H265 -> {
+                            if (fram.isIFrame()) {
+                                mNoFramIndex = -1
+                            }
+
+                            // ★ 首帧 I 帧过滤：
+                            // 启动后收到的第一个视频帧必须是 I 帧才入队，
+                            // 否则丢弃，直到 I 帧到来。这保证 DecodeVideoJob
+                            // 拿到的第一帧一定是 I 帧，避免首帧 P 帧送 native
+                            // 导致“前几秒黑屏”。
+                            if (isWaitFirstIFrame) {
+                                if (fram.isIFrame()) {
+                                    isWaitFirstIFrame = false
+                                    nPrevFrmNo = currFrmNo
+                                    avChannel?.videoFPS = (avChannel?.videoFPS ?: 0) + 1
+                                    avChannel?.VideoFrameQueue?.addLast(fram)
+                                    d("first I frame arrived, frmNo=$currFrmNo")
+                                } else {
+                                    d("wait first I frame, drop P frame frmNo=$currFrmNo")
+                                }
+                            } else {
+                                val isContinuous = currFrmNo == nPrevFrmNo + 1 ||
+                                        (nPrevFrmNo == 0xFFFFFFFL && currFrmNo == 0L)
+                                if (fram.isIFrame() || isContinuous) {
+                                    nPrevFrmNo = currFrmNo
+                                    avChannel?.videoFPS = (avChannel?.videoFPS ?: 0) + 1
+                                    avChannel?.VideoFrameQueue?.addLast(fram)
+                                }
+                            }
                         }
 
-                        nReadSize = AVAPIs.avRecvFrameData2(
-                            getAvIndex(), buf, buf.size, outBufSize, outFrmSize, pFrmInfoBuf,
-                            pFrmInfoBuf.size, outFrmInfoBufSize, pFrmNo
-                        )
-                        d(TAG, "amera video data nReadSize=[$nReadSize],running[$isRunning]")
-                        d(
-                            TAG,
-                            "AVAPIs.AV_ER_INCOMPLETE_FRAME========== nReadSize=[$nReadSize],running[$isRunning]"
-                        )
+                        AVFrame.MEDIA_CODEC_VIDEO_MPEG4 -> {
+                            if (fram.isIFrame() && isFirstIFrame) {
+                                avChannel?.IOCtrlQueue?.Enqueue(
+                                    getAvIndex(),
+                                    4098,
+                                    AVIOCTRLDEFs.receiveFirstIFrame(
+                                        avChannel.mChannel, 0
+                                    )
+                                )
+                                isFirstIFrame = false
+                            }
 
-                        when {
-                            nReadSize >= 0 -> {
-                                i(TAG,"RecvVideoJob recv frame")
-                                avChannel?.videoBPS = (avChannel?.videoBPS ?: 0) + outBufSize[0]
-                                nFrmCount++
+                            if (isWaitFirstIFrame) {
+                                if (fram.isIFrame()) {
+                                    isWaitFirstIFrame = false
+                                    nPrevFrmNo = currFrmNo
+                                    avChannel?.videoFPS = (avChannel?.videoFPS ?: 0) + 1
+                                    avChannel?.VideoFrameQueue?.addLast(fram)
+                                }
+                            } else {
+                                val isContinuous = currFrmNo == nPrevFrmNo + 1 ||
+                                        (nPrevFrmNo == 0xFFFFFFFL && currFrmNo == 0L)
+                                if (fram.isIFrame() || isContinuous) {
+                                    nPrevFrmNo = currFrmNo
+                                    avChannel?.videoFPS = (avChannel?.videoFPS ?: 0) + 1
+                                    avChannel?.VideoFrameQueue?.addLast(fram)
+                                }
+                            }
+                        }
 
-                                val framData = ByteArray(nReadSize)
-                                System.arraycopy(buf, 0, framData, 0, nReadSize)
+                        AVFrame.MEDIA_CODEC_VIDEO_MJPEG -> {
+                            // MJPEG 每帧独立，不需要 I 帧过滤
+                            isWaitFirstIFrame = false
+                            if (LocalRecordHelper.recording
+                                && LocalRecordHelper.isRecordingOwner(avChannel)
+                            ) {
+                                LocalRecordHelper.recordVideoFrame(
+                                    fram.frmData,
+                                    fram.frmSize,
+                                    true
+                                )
+                            }
+                            try {
+                                val bmp = BitmapFactory.decodeByteArray(
+                                    framData, 0, nReadSize
+                                )
+                                dispatcher.postFrameData(
+                                    avChannel?.mChannel ?: -1,
+                                    bmp,
+                                    fram.deviceCurrentTime
+                                )
+                                avChannel?.lastFrame = bmp
+                            } catch (e: Exception) {
+                                e("decode mjpeg fail", e)
+                            }
+                            delay(32L)
+                        }
+                    }
+                }
 
-                                val fram = AVFrame(
+                nReadSize == AVAPIs.AV_ER_SESSION_CLOSE_BY_REMOTE
+                        || nReadSize == AVAPIs.AV_ER_REMOTE_TIMEOUT_DISCONNECT -> {
+                    d("session closed nReadSize=[$nReadSize]")
+                }
+
+                nReadSize == AVAPIs.AV_ER_DATA_NOREADY -> {
+                    delay(32)
+                    if (mNoFramIndex >= 0) {
+                        mNoFramIndex++
+                        if (mNoFramIndex >= 35) {
+                            if (isRunning && getAvIndex() >= 0 && mSID >= 0
+                                && nCodecId != AVFrame.MEDIA_CODEC_VIDEO_MJPEG
+                            ) {
+                                avChannel?.IOCtrlQueue?.Enqueue(
+                                    getAvIndex(), 511,
+                                    Packet.intToByteArray_Little(0)
+                                )
+                            }
+                            mNoFramIndex = 0
+                        }
+                    }
+                }
+
+                nReadSize == AVAPIs.AV_ER_MEM_INSUFF
+                        || nReadSize == AVAPIs.AV_ER_LOSED_THIS_FRAME -> {
+                    mNoFramIndex = 0
+                    nFrmCount++
+                    nIncompleteFrmCount++
+                }
+
+                nReadSize == AVAPIs.AV_ER_INCOMPLETE_FRAME -> {
+                    mNoFramIndex = 0
+                    nFrmCount++
+                    avChannel?.videoBPS = (avChannel?.videoBPS ?: 0) + outBufSize[0]
+
+                    if (outFrmInfoBufSize[0] == 0
+                        || outFrmSize[0] != outBufSize[0]
+                        || pFrmInfoBuf[2].toInt() == 0
+                    ) {
+                        nIncompleteFrmCount++
+                    } else {
+                        val _framData = ByteArray(outFrmSize[0])
+                        System.arraycopy(buf, 0, _framData, 0, outFrmSize[0])
+                        nCodecId = Packet.byteArrayToShort_Little(pFrmInfoBuf, 0).toInt()
+
+                        when (nCodecId) {
+                            AVFrame.MEDIA_CODEC_VIDEO_MJPEG,
+                            AVFrame.MEDIA_CODEC_VIDEO_MPEG4 -> {
+                                nIncompleteFrmCount++
+                            }
+
+                            AVFrame.MEDIA_CODEC_VIDEO_H264,
+                            AVFrame.MEDIA_CODEC_VIDEO_H265 -> {
+                                val frame = AVFrame(
                                     pFrmNo[0].toLong(),
                                     AVFrame.FRM_STATE_COMPLETE,
                                     pFrmInfoBuf,
-                                    framData,
-                                    nReadSize,
-                                    avChannel?.playMode?.value ?: PlayMode.PLAY_LIVE.value
+                                    _framData,
+                                    outFrmSize[0],
+                                    avChannel?.playMode?.value
+                                        ?: PlayMode.PLAY_LIVE.value
                                 )
-                                emit(getFrameTimeInfo(fram.deviceCurrentTime))
-                                d(TAG, "---codeId=${fram.codec_id.toInt()}")
-                                avChannel?.codeId = fram.codec_id.toInt()
-                                d(
-                                    TAG,
-                                    "AVAPIs.AV_ER_INCOMPLETE_FRAME========== nReadSize=[$nReadSize],running[$isRunning]  i frame[,IFrame[${fram.isIFrame()}]"
-                                )
-                                nCodecId = fram.codec_id.toInt()
-//                                d(TAG, "camera video data nReadSize[$nReadSize],setSize[]")
+                                frame.recvLocalTime = SystemClock.uptimeMillis()
+                                val currFrmNo = pFrmNo[0].toLong()
 
-//                            if (avChannel?.recording == true && fram.isIFrame() && LocalRecordHelper.recording) {
-
-
-                                if (!fram.isIFrame() && LocalRecordHelper.recording && !isFirstRecording && nCodecId != AVFrame.MEDIA_CODEC_VIDEO_MJPEG) {
-                                    isFirstRecording = true
-                                    requestIFrame()
-                                }
-                                if (nCodecId == AVFrame.MEDIA_CODEC_VIDEO_MJPEG && !isFirstRecording && LocalRecordHelper.recording) {
-                                    isFirstIFrame = true
-                                }
-
-                                if ((fram.isIFrame() || nCodecId == AVFrame.MEDIA_CODEC_VIDEO_MJPEG) && LocalRecordHelper.recording) {
-                                    LocalRecordHelper.setParseBuffer(fram.frmData)
-                                    LocalRecordHelper.canRecording = true
-
-
-//                                    if(nCodecId != AVFrame.MEDIA_CODEC_VIDEO_H265){
-//                                        val _data = ByteArray(fram.frmSize)
-//                                        System.arraycopy(fram.frmData, 0, _data, 0, fram.frmSize)
-//                                        LocalRecordHelper.recordVideoFrame(
-//                                            _data,
-//                                            _data.size,
-//                                            fram.isIFrame()
-//                                        )
-//                                    }
-
-                                }
-
-                                if (!LocalRecordHelper.recording) {
-                                    isFirstRecording = false
-                                }
-
-
-                                nOnlineNumber = fram.onlineNum.toInt()
-                                d(TAG, "codeId=$nCodecId")
-
-                                when (nCodecId) {
-                                    AVFrame.MEDIA_CODEC_VIDEO_H264,
-                                    AVFrame.MEDIA_CODEC_VIDEO_H265 -> {
-                                        if (fram.isIFrame()) {
-                                            mNoFramIndex = -1
-                                        }
-                                        if (fram.isIFrame() || pFrmNo[0].toLong() == nPrevFrmNo + 1) {
-                                            nPrevFrmNo = pFrmNo[0].toLong()
-                                            d(TAG, "codeId=$nCodecId ----- assLast")
-                                            avChannel?.videoFPS = (avChannel?.videoFPS ?: 0) + 1
-                                            avChannel?.VideoFrameQueue?.addLast(fram)
-                                        }
+                                if (isWaitFirstIFrame) {
+                                    if (frame.isIFrame()) {
+                                        isWaitFirstIFrame = false
+                                        nPrevFrmNo = currFrmNo
+                                        avChannel?.VideoFrameQueue?.addLast(frame)
                                     }
-
-                                    AVFrame.MEDIA_CODEC_VIDEO_MPEG4 -> {
-                                        if (fram.isIFrame() && isFirstIFrame) {
-                                            avChannel?.IOCtrlQueue?.Enqueue(
-                                                4098, AVIOCTRLDEFs.receiveFirstIFrame(
-                                                    avChannel.mChannel, 0
-                                                )
-                                            )
-                                            isFirstIFrame = false
-                                        }
-
-                                        if (fram.isIFrame() || (pFrmNo[0].toLong() == nPrevFrmNo + 1)) {
-                                            nPrevFrmNo = pFrmNo[0].toLong()
-
-                                            avChannel?.videoFPS = (avChannel?.videoFPS ?: 0) + 1
-                                            d(TAG, "recv video quality=${isChangeVideoQuality}")
-                                            avChannel?.VideoFrameQueue?.addLast(fram)
-                                        }
-                                    }
-
-                                    AVFrame.MEDIA_CODEC_VIDEO_MJPEG -> {
-                                        if (LocalRecordHelper.recording) {
-                                            LocalRecordHelper.recordVideoFrame(
-                                                fram.frmData,
-                                                fram.frmSize,
-                                                true
-                                            )
-                                        }
-                                        try {
-                                            val bmp =
-                                                BitmapFactory.decodeByteArray(
-                                                    framData,
-                                                    0,
-                                                    nReadSize
-                                                )
-                                            d(TAG, "MEDIA_CODEC_VIDEO_MJPEG bmp----")
-                                            emit(getFrameBitmapInfo(bmp, fram.deviceCurrentTime))
-                                            avChannel?.lastFrame = bmp
-                                        } catch (e: Exception) {
-                                            e.printStackTrace()
-                                        }
-                                        delay(32L)
-                                    }
-                                }
-                            }
-
-                            nReadSize == AVAPIs.AV_ER_SESSION_CLOSE_BY_REMOTE
-                                    || nReadSize == AVAPIs.AV_ER_REMOTE_TIMEOUT_DISCONNECT -> {
-                                d(TAG, "nReadSize=[$nReadSize]")
-                            }
-
-                            nReadSize == AVAPIs.AV_ER_DATA_NOREADY -> {
-                                delay(32)
-                                d(TAG, "-------------- mNoFramIndex=${mNoFramIndex}")
-//                                d(TAG, "AVAPIs.AV_ER_DATA_NOREADY mNoFramIndex[$mNoFramIndex]")
-                                if (mNoFramIndex >= 0) {
-                                    mNoFramIndex++
-                                    if (mNoFramIndex >= 35) {
-                                        d(TAG, "++++ mNoFramIndex=${mNoFramIndex}")
-                                        if (isRunning && isActive && getAvIndex() >= 0 && mSID >= 0) {
-                                            d(TAG, "*** mNoFramIndex=${mNoFramIndex}")
-                                            //重新请求IFrame
-                                            if (nCodecId != AVFrame.MEDIA_CODEC_VIDEO_MJPEG) {
-                                                avChannel?.IOCtrlQueue?.Enqueue(
-                                                    getAvIndex(), 511,
-                                                    Packet.intToByteArray_Little(0)
-                                                )
-                                            }
-                                            d(TAG, "### mNoFramIndex=${mNoFramIndex}")
-                                            mNoFramIndex = 0
-                                        }
-                                    }
-
-                                    d(TAG, "###--- mNoFramIndex=${mNoFramIndex}")
-                                }
-                            }
-
-                            nReadSize == AVAPIs.AV_ER_MEM_INSUFF
-                                    || nReadSize == AVAPIs.AV_ER_LOSED_THIS_FRAME -> {
-                                mNoFramIndex = 0
-                                nFrmCount++
-                                nIncompleteFrmCount++
-                                nFlow_total_frame_count++
-                            }
-
-                            nReadSize == AVAPIs.AV_ER_INCOMPLETE_FRAME -> {
-                                d(TAG, "AVAPIs.AV_ER_INCOMPLETE_FRAME==========")
-                                mNoFramIndex = 0
-                                nFrmCount++
-                                nFlow_total_actual_frame_size += outBufSize[0]
-                                nFlow_total_expected_frame_size += outFrmSize[0]
-                                nFlow_total_frame_count++
-                                avChannel?.videoBPS = (avChannel?.videoBPS ?: 0) + outBufSize[0]
-
-                                if (outFrmInfoBufSize[0] == 0 || outFrmSize[0] != outBufSize[0] || pFrmInfoBuf[2].toInt() == 0) {
-                                    nIncompleteFrmCount++
                                 } else {
-                                    val _framData = ByteArray(outFrmSize[0])
-                                    System.arraycopy(buf, 0, _framData, 0, outFrmSize[0])
-                                    nCodecId =
-                                        Packet.byteArrayToShort_Little(pFrmInfoBuf, 0).toInt()
-
-                                    when (nCodecId) {
-                                        AVFrame.MEDIA_CODEC_VIDEO_MJPEG -> {
-//                                            if (outFrmInfoBufSize[0] == 0 || outFrmSize[0] != outBufSize[0] || pFrmInfoBuf[2].toInt() == 0) {
-                                            nIncompleteFrmCount++
-//                                            } else {
-//                                                val frame = AVFrame(
-//                                                    pFrmNo[0].toLong(),
-//                                                    AVFrame.FRM_STATE_COMPLETE,
-//                                                    pFrmInfoBuf,
-//                                                    _framData,
-//                                                    outFrmSize[0],
-//                                                    avChannel?.playMode?.value
-//                                                        ?: PlayMode.PLAY_LIVE.value
-//                                                )
-//                                                try {
-//                                                    val bmp =
-//                                                        BitmapFactory.decodeByteArray(
-//                                                            frame.frmData,
-//                                                            0,
-//                                                            frame.frmSize
-//                                                        )
-//                                                    d(TAG,"MEDIA_CODEC_VIDEO_MJPEG bmp----")
-//                                                    emit(getFrameBitmapInfo(bmp, frame.deviceCurrentTime))
-//                                                    avChannel?.lastFrame = bmp
-//                                                } catch (e: Exception) {
-//                                                    e.printStackTrace()
-//                                                }
-//                                            }
-
-                                        }
-
-                                        AVFrame.MEDIA_CODEC_VIDEO_MPEG4 -> {
-                                            nIncompleteFrmCount++
-                                        }
-
-                                        AVFrame.MEDIA_CODEC_VIDEO_H264,
-                                        AVFrame.MEDIA_CODEC_VIDEO_H265 -> {
-                                            if (outFrmInfoBufSize[0] == 0 || outFrmSize[0] != outBufSize[0] || pFrmInfoBuf[2].toInt() == 0) {
-                                                nIncompleteFrmCount++
-                                            } else {
-                                                val frame = AVFrame(
-                                                    pFrmNo[0].toLong(),
-                                                    AVFrame.FRM_STATE_COMPLETE,
-                                                    pFrmInfoBuf,
-                                                    _framData,
-                                                    outFrmSize[0],
-                                                    avChannel?.playMode?.value
-                                                        ?: PlayMode.PLAY_LIVE.value
-                                                )
-                                                if (frame.isIFrame() || pFrmNo[0].toLong() == nPrevFrmNo + 1) {
-                                                    d(
-                                                        TAG,
-                                                        "AVAPIs.AV_ER_INCOMPLETE_FRAME========== addLast"
-                                                    )
-                                                    nPrevFrmNo = pFrmNo[0].toLong()
-                                                    avChannel?.VideoFrameQueue?.addLast(frame)
-                                                    nFlow_total_actual_frame_size += outBufSize[0]
-                                                    nFlow_total_expected_frame_size += outFrmSize[0]
-                                                } else {
-                                                    nIncompleteFrmCount++
-                                                }
-                                            }
-                                        }
+                                    val isContinuous = currFrmNo == nPrevFrmNo + 1 ||
+                                            (nPrevFrmNo == 0xFFFFFFFL && currFrmNo == 0L)
+                                    if (frame.isIFrame() || isContinuous) {
+                                        nPrevFrmNo = currFrmNo
+                                        avChannel?.VideoFrameQueue?.addLast(frame)
+                                    } else {
+                                        nIncompleteFrmCount++
                                     }
                                 }
-
                             }
                         }
                     }
                 }
-                d(TAG, "recvvideo destroy [$mSID],[${getAvIndex()}]")
-                avChannel?.VideoFrameQueue?.removeAll()
-                if (mSID >= 0 && getAvIndex() >= 0) {
-                    avChannel?.IOCtrlQueue?.Enqueue(
-                        getAvIndex(),
-                        767,
-                        Packet.intToByteArray_Little(0)
-                    )
-                }
-                //移除视频缓存
-                AVAPIs.avClientCleanLocalVideoBuf(getAvIndex())
-            }.flowOn(Dispatchers.IO)
-                .catch {
-                    e(TAG,"RecvVideoJob catch -----")
-                }
-                .collect {
+            }
+        }
+    }
 
-                    when (it.eventType) {
-                        Camera.EXTRA_EVENT_HAD_CLEAN_VIDEOBUF -> {
-                            iavChannelStatus?.onAVChannelReceiveExtraInfo(
-                                avChannel?.mChannel ?: -1,
-                                it.eventType,
-                                it.recvFrame,
-                                it.dispFrame
-                            )
-                        }
+    private fun cleanup() {
+        d("recv cleanup")
+        isRunning = false
 
-                        -1 -> {
-                            iavChannelStatus?.onAVChannelReceiverFrameInfo(
-                                avChannel?.mChannel ?: -1,
-                                it.bitRate,
-                                it.frameRate,
-                                it.onlineNm,
-                                it.frameCount,
-                                it.incompleteFrameCount
-                            )
-                        }
-
-                        -2 -> {
-                            iavChannelStatus?.onAVChannelReceiverFrameData(
-                                avChannel?.mChannel ?: -1, it.bitmap,
-                            )
-                            iavChannelStatus?.onAVChannelReceiverFrameData(
-                                avChannel?.mChannel ?: -1, it.bitmap, it.deviceTime
-                            )
-                        }
-
-                        -3 -> {
-                            iavChannelStatus?.onAVChannelReceiverFrameDataTime(it.deviceTime)
-                        }
-                    }
-                }
-
+        avChannel?.VideoFrameQueue?.removeAll()
+        if (mSID >= 0 && getAvIndex() >= 0) {
+            avChannel?.IOCtrlQueue?.Enqueue(
+                getAvIndex(),
+                767,
+                Packet.intToByteArray_Little(0)
+            )
+            AVAPIs.avClientCleanLocalVideoBuf(getAvIndex())
         }
 
-
+        d("recv cleanup done")
+        Handler(Looper.getMainLooper()).post { dispatcher.release() }
     }
 
     fun stop() {
         isRunning = false
-        e(TAG, "amera video data stop")
+        scope?.cancel()
+        scope = null
+        runJob = null
     }
 
     fun setChangeVideoQuality(changeVideoQuality: Boolean) {
-        Liotc.d("AvChannel", "changeQualityStopDecoderVideo: recv ")
-//        avChannel?.VideoFrameQueue?.removeAll()
-//        isChangeVideoQuality = changeVideoQuality
+        Liotc.d("AvChannel", "changeQualityStopDecoderVideo: recv $changeVideoQuality")
+        isChangeVideoQuality = changeVideoQuality
     }
 
-    fun changeVideoQualityStopDecoderVideo() {
-
+    private fun d(msg: String) {
+        vLog(TAG, "$msg uid[${avChannel?.uid}]")
     }
 
-    private fun d(tag: String, msg: String) {
-        Liotc.d(tag, "$msg   uid[${avChannel?.uid}]")
+    private fun e(msg: String, t: Throwable? = null) {
+        vErr(TAG, "$msg uid[${avChannel?.uid}] error=${t?.message}")
     }
-
-    private fun i(tag: String, msg: String) {
-        Liotc.i(tag, "$msg   uid[${avChannel?.uid}]")
-    }
-
-    private fun e(tag: String, msg: String) {
-        Liotc.e(tag, "$msg   uid[${avChannel?.uid}]")
-    }
-
 }
 
-/**视频数据解析*/
+// ===========================================================================
+// 视频数据解析
+// ===========================================================================
+
+internal class DecoderVideoInfo(val bitmap: Bitmap?, val time: Long)
+
+/**
+ * 视频数据解析 Job。
+ *
+ * 修复点（相对上一版）：
+ * - [isWaitIFrame] 初始为 true：首帧必须是 I 帧才送 native，
+ *   即使 RecvVideoJob 首帧过滤漏了，这里也能兜底丢弃 P 帧。
+ * - decode pts：直播传 0（native 用 AV_NOPTS_VALUE），回放传 timestamp。
+ */
 class DecodeVideoJob(
     val avChannel: AVChannel?,
-    var isRunning: Boolean = false,
-    var iavChannelStatus: IAVChannelListener?,
+    @Volatile var isRunning: Boolean = false,
+    iavChannelStatus: IAVChannelListener?,
     var withYuv: Boolean = false
 ) {
 
@@ -543,568 +738,508 @@ class DecodeVideoJob(
 
     private val TAG = "DecodeVideoJob"
 
-    private var runJob: Job? = null
+    private val dispatcher = MainThreadVideoDispatcher(iavChannelStatus)
 
-    private var mVideoDecoder: VideoDecoder? = null
+    private var multipDeviceDecoderVideoInfo: MultiDeviceDecoder? = null
     private var mVideoBuffer: ByteBuffer? = null
-    private var mVideoOutBuffer: ByteBuffer? = null
     private var mYuvData: ByteArray? = null
     private var mArgbData: ByteArray? = null
 
-    private fun isActive() = runJob?.isActive == true
+    private var scope: CoroutineScope? = null
+    private var runJob: Job? = null
 
     private var ratation = 0
 
+    @Volatile
     private var isChangeVideoQuality = false
+
+    private var isMpeg4Init = false
+    private val mpeg4OutBuf: ByteArray = ByteArray(MAX_FRAMEBUF)
+    private val mpeg4OutSize = IntArray(1)
+    private val mpeg4OutW = IntArray(1)
+    private val mpeg4OutH = IntArray(1)
 
     fun setRatation(ratation: Int) {
         this.ratation = ratation
     }
 
     fun start(context: Context?) {
-
-        if (context == null) {
-            return
-        }
+        d("RecvVideoJob start-----0000  DecodeVideoJob")
+        if (context == null) return
         mContext = WeakReference(context)
-
+        d("RecvVideoJob start-----11111  DecodeVideoJob")
         if (isRunning) {
             d("DecodeVideoJob is Running,not rerun")
             return
         }
-
-        var avFrameSize = 0
-        var videoWidth = 0
-        var videoHeight = 0
-        var firstTimeStampFromDevice = 0L
-        var firstTimeStampFromLocal = 0L
-        var sleepTime = 0L
-        var t1 = 0L
-        var lastUpdateDispFrmPreSec = 0L
-        var lastFrameTimeStamp = 0L
-        var delayTime = 0L
-        var bufOut: ByteArray? = ByteArray(MAX_FRAMEBUF)
-
-        var bmp: Bitmap? = null
-
-        val out_width = IntArray(1)
-        val out_height = IntArray(1)
-        val out_size = IntArray(1)
-
-        var decoderIsInit = false
-
-        var mpegtIsInit = false
-
-        var mAvFrame: AVFrame? = null
-
-        avChannel?.videoFPS = 0
+        d("RecvVideoJob start-----2222  DecodeVideoJob")
         isRunning = true
-
-        var isWaitIFrame = false
-        var llastFrameSize = -1L
-        var lcurrentFrameSize = -1L
-        var videoDecodeResult = -1
-
         isChangeVideoQuality = false
+        avChannel?.videoFPS = 0
 
-        runJob = GlobalScope.launch(Dispatchers.Main) {
-            flow {
-                var lastIFrameSize = -1
-                avChannel?.refreshSid()
-                avChannel?.lastAudioPlaybackTimeStamp = -1
-                while (isRunning && isActive) {
-                    avChannel?.refreshSid()
-                    if (isChangeVideoQuality) {
-                        Liotc.d("AvChannel", "videoDecodeResult == -4: destory decoder ")
-                        decoderIsInit = false
-                        try {
-                            mVideoDecoder?.unfinalize()
-                        } catch (e: Exception) {
-                            e.printStackTrace()
-                        }
+        val newScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        scope = newScope
+        runJob = newScope.launch {
+            try {
+                d("RecvVideoJob start-----3333  DecodeVideoJob")
+                decodeLoop()
+            } catch (e: CancellationException) {
+                d("decode cancelled")
+            } catch (e: Exception) {
+                e("decode loop crashed", e)
+            } finally {
+                cleanup()
+            }
+        }
+    }
 
-                        mVideoBuffer?.clear()
-                        mVideoOutBuffer?.clear()
-                        mVideoBuffer = null
-                        mVideoOutBuffer = null
-                        mVideoDecoder = null
-                        continue
-                    }
+    private suspend fun decodeLoop() {
+        // 连续解码失败计数：达到阈值才重建解码器
+        var decodeFailCount = 0
 
-                    if (avChannel?.VideoFrameQueue == null) {
-                        return@flow
-                    }
-                    if ((avChannel.VideoFrameQueue?.mSize ?: 0) <= 0) {
-                        delay(4L)
-                        continue
-                    }
-                    d("decode video quality=${isChangeVideoQuality}")
-                    //如果正在切换视频分辨率的时候，停止解析
+        avChannel?.refreshSid()
+        avChannel?.lastAudioPlaybackTimeStamp = -1
 
-                    d("decode video quality=${isChangeVideoQuality} ----")
+        // A/V 同步基准：上一帧的设备时间戳与本地播放时刻。
+        // 用「相邻两帧增量」而不是「首帧 + 累计进度」：
+        // 绝对基准一旦配对偏晚（清缓存 / 丢帧 / 时间戳跳变后重置），
+        // 就会一直算出恒正的几百毫秒 sleepTime，每帧都睡，
+        // 解码吞吐掉到 1~2fps，队列持续积压，追帧又因无 I 帧而无效。
+        var lastFrameTs = 0L
+        var lastFrameLocal = 0L
 
-                    if ((avChannel.VideoFrameQueue?.mSize ?: 0) > 0) {
-                        mAvFrame = avChannel.VideoFrameQueue?.removeHead()
-                        if (mAvFrame == null) {
-                            delay(4L)
-                            continue
-                        }
+        // 最近一次的落后量（负数表示落后），用于周期检查与日志
+        var lastSleepTime = 0L
 
-                        if (isWaitIFrame && mAvFrame?.isIFrame() != true) {
-                            delay(10L)
-                            continue
-                        }
+        // ★ 绝对延迟探测：每帧独立计算 offset = 到达时刻 - 设备时间戳，
+        // 用「滑动窗口最小值」作基线，offset 超出基线多少就是当前的积压量。
+        // 注意不能用「累计进度差」：断流期间没有样本，恢复后一个样本就能把
+        // 累计差拉低 3s，基线被永久污染，之后每帧都误判成延迟。
+        var arrMinOffset = 0L
+        var arrMinOffsetAt = 0L
+        var lastArrLagMs = 0L
+        var lastArrLagCatchUpAt = 0L
+        // 延迟首次超阈值的时刻，用于「持续超阈值才追帧」的判定
+        var arrLagViolationSince = 0L
+
+        // 统计
+        var decodedInWindow = 0
+        var droppedTotal = 0L
+        var logAt = SystemClock.uptimeMillis()
+        var lastLagCheckAt = logAt
+        var lastLagLogAt = 0L
+
+        // ★ 首帧必须是 I 帧：初始 true，丢弃首帧 P 帧，直到 I 帧
+        var isWaitIFrame = true
+        // 开始等待 I 帧的时刻，用于超时兜底（避免设备不响应 511 时画面永久定格）
+        var waitIFrameAt = 0L
+
+        while (isRunning && currentCoroutineContext().isActive) {
+            avChannel?.refreshSid()
+
+            if (isChangeVideoQuality) {
+                d("changeQuality: destroy decoder")
+                releaseDecoder()
+                isChangeVideoQuality = false
+                decodeFailCount = 0
+                isWaitIFrame = true
+                continue
+            }
+
+            val queue = avChannel?.VideoFrameQueue ?: return
+            if (queue.mSize <= 0) {
+                delay(4L)
+                continue
+            }
+
+            // ★ 追帧 1（按积压帧数）：队列积压超过阈值，丢弃到最新的 I 帧。
+            // dropToLatestIFrame 丢到「最后一个 I 帧」之前，之后从该 I 帧继续解码。
+            if (queue.mSize > MAX_VIDEO_BACKLOG_FRAMES) {
+                val dropped = queue.dropToLatestIFrame()
+                if (dropped > 0) {
+                    droppedTotal += dropped
+                    isWaitIFrame = true
+                    // ★ 这里绝不请求 511：积压的帧已经在本地队列里，
+                    // 丢到最新 I 帧后延迟当场归零，数据全都到了。
+                    // 再发 511 会让设备重新编码 I 帧并停推 2~3s，
+                    // 实测能把 900ms 延迟放大到 1500ms 并造成数秒卡顿。
+                    d("catch up: backlog drop=$dropped total=$droppedTotal queue=${queue.mSize}")
+                    continue
+                }
+                // 队列里的帧都在同一个 GOP 内（没有 I 帧可跳）：
+                // 这里绝不能「边丢边等
+            // I 帧」——那会让画面定格整整一个 GOP（数秒），
+                // 比多看几百毫秒的旧画面卡得多。按正常流程快速解码即可，
+                // 节奏控制已经保证有积压时不 sleep，队列会自然被抽干。
+            }
+
+            val mAvFrame = queue.removeHead() ?: run {
+                delay(4L)
+                null
+            } ?: continue
+
+            if (isWaitIFrame) {
+                val waitNow = SystemClock.uptimeMillis()
+                if (waitIFrameAt == 0L) waitIFrameAt = waitNow
+                if (!mAvFrame.isIFrame()) {
+                    // 等不到 I 帧时不能无限丢弃：设备若不响应 511，
+                    // 画面会一直定格在上一帧，比花屏更糟。
+                    if (waitNow - waitIFrameAt > MAX_WAIT_IFRAME_MS) {
+                        d("wait I frame timeout(${waitNow - waitIFrameAt}ms), resume decoding")
                         isWaitIFrame = false
+                        waitIFrameAt = 0L
+                    } else {
+                        delay(10L)
+                        mAvFrame.frmData = null
+                        continue
+                    }
+                } else {
+                    waitIFrameAt = 0L
+                }
+            }
+            isWaitIFrame = false
 
-                        avFrameSize = mAvFrame?.frmSize ?: 0
+            val avFrameSize = mAvFrame.frmSize
 
-                        d("i frame[${mAvFrame?.isIFrame()}] w=${mAvFrame?.videoWidth} h=${mAvFrame?.videoHeight} size=${avChannel.VideoFrameQueue?.mSize}")
+            if (avFrameSize <= 0) {
+                mAvFrame.frmData = null
+                continue
+            }
 
-                        val count = avChannel.VideoFrameQueue?.mSize ?: 0
-//                        if (avChannel.playMode == PlayMode.PLAY_BACK) {
-//                            d("playback audio video lastFrameTimeStamp=${lastFrameTimeStamp} first=${avChannel.VideoFrameQueue?.getFirstFrame()?.timestamp}")
-//                            if (lastFrameTimeStamp < (avChannel.VideoFrameQueue?.getFirstFrame()?.timestamp
-//                                    ?: 0)
-//                            ) {
-//                                delayTime = 0
-//                                lastFrameTimeStamp = 0
-//                                firstTimeStampFromLocal = 0
-//                                firstTimeStampFromDevice = 0
-//                            }
-//                        }
-//                        d("playback audio video count=${count} delayTime=${delayTime}")
+            val frmData = mAvFrame.frmData
+            if (frmData == null || frmData.size < avFrameSize) {
+                mAvFrame.frmData = null
+                continue
+            }
 
-                        if (count > 0 && delayTime > 2000) {
-                            avChannel.VideoFrameQueue?.isDroping = true
+            val _data = ByteArray(avFrameSize)
+            System.arraycopy(frmData, 0, _data, 0, avFrameSize)
 
-                            var avFrame = avChannel.VideoFrameQueue?.removeHead()
+            avChannel?.lastAudioPlaybackTimeStamp = mAvFrame.timestamp
 
-                            if (avFrame == null) {
-                                continue
-                            }
-                            avChannel?.lastAudioPlaybackTimeStamp = avFrame.timestamp
-                            var skipTime = avFrame.timestamp - lastFrameTimeStamp
-                            lastFrameTimeStamp = avFrame.timestamp.toLong()
+            val codecId = mAvFrame.codec_id.toInt()
+            when (codecId) {
+                AVFrame.MEDIA_CODEC_VIDEO_H264,
+                AVFrame.MEDIA_CODEC_VIDEO_H265 -> {
+                    if (!ensureDecoder(codecId)) {
+                        mAvFrame.frmData = null
+                        continue
+                    }
 
-                            while (isActive) {
-//                                d("playback audio video 22222 count=${count} delayTime=${delayTime}")
-                                ensureActive()
-                                if (avChannel.VideoFrameQueue?.isFirstIFrame() != true) {
-                                    avFrame = avChannel.VideoFrameQueue?.removeHead()
-                                    if (avFrame == null) {
-                                        avChannel.VideoFrameQueue?.isDroping = true
-                                        isWaitIFrame = true
-                                        break
-                                    } else {
-                                        skipTime += (avFrame.timestamp - lastFrameTimeStamp)
-                                        d("low decode performance, drop [${if (avFrame.isIFrame()) "I" else "P"}]frame, skip time:[${avFrame.timestamp - lastFrameTimeStamp}],total skip:[$skipTime],index[${avFrame.frmNo}],camera video data")
-                                        lastFrameTimeStamp = avFrame.timestamp.toLong()
-                                    }
-                                } else {
-                                    d("low decode performance 2, drop [${if (avFrame?.isIFrame() == true) "I" else "P"}]frame, skip time:[${(avFrame?.timestamp ?: 0) - lastFrameTimeStamp}],total skip:[$skipTime],index[${avFrame?.frmNo}],camera video data")
-                                    avChannel.VideoFrameQueue?.isDroping = false
-                                    delayTime -= skipTime
-                                    isWaitIFrame = true
-                                    break
-                                }
-                                delayTime -= skipTime
+                    mVideoBuffer?.clear()
+                    if (avFrameSize < MAX_FRAMEBUF) {
+                        mVideoBuffer?.put(frmData, 0, avFrameSize)
+                    }
+                    mVideoBuffer?.flip()
+
+                    // 直播传 0（native 用 AV_NOPTS_VALUE），回放传真实 timestamp
+                    val pts = if (avChannel.playMode == PlayMode.PLAY_BACK) {
+                        mAvFrame.timestamp.toLong()
+                    } else {
+                        0L
+                    }
+
+                    val decodeResult = if (withYuv) {
+                        mVideoBuffer?.let { b ->
+                            multipDeviceDecoderVideoInfo?.decode(b, avFrameSize, pts, mYuvData)
+                        } ?: -1
+                    } else {
+                        mVideoBuffer?.let { b ->
+                            multipDeviceDecoderVideoInfo?.decode(b, avFrameSize, pts)
+                        } ?: -1
+                    }
+
+                    val w = multipDeviceDecoderVideoInfo?.getWidth() ?: 0
+                    val h = multipDeviceDecoderVideoInfo?.getHeight() ?: 0
+                    // 注意：result==0 且 w/h==0 表示“数据已喂入但还没解出完整帧”，
+                    // 是解码器刚创建后的正常状态，不是错误，只有 result<0 才是真失败。
+                    if (decodeResult < 0) {
+                        decodeFailCount++
+                        if (decodeFailCount <= 3 || decodeFailCount % 30 == 0) {
+                            e(
+                                "decode fail count=$decodeFailCount w=$w h=$h" +
+                                        " result=$decodeResult iF=${mAvFrame.isIFrame()}" +
+                                        " size=$avFrameSize"
+                            )
+                        }
+                        // 连续失败多次：解码器状态与码流不匹配（分辨率/画质被设备侧切换），
+                        // 重建解码器并从下一个 I 帧重新开始，代替旧的“按 I 帧大小猜”逻辑。
+                        if (decodeFailCount >= MAX_DECODE_FAIL_BEFORE_RECREATE) {
+                            decodeFailCount = 0
+                            d("recreate decoder after $MAX_DECODE_FAIL_BEFORE_RECREATE decode failures")
+                            releaseDecoder()
+                            isWaitIFrame = true
+                            // 让接收线程清缓存并请求 I 帧，避免长时间等不到关键帧
+                            avChannel?.requestCatchUp = true
+                            mAvFrame.frmData = null
+                            continue
+                        }
+                    } else {
+                        decodeFailCount = 0
+                    }
+
+                    if (w > 0 && h > 0 && decodeResult >= 0) {
+                        // 从复用池取帧，避免每帧 8~12MB 的 Bitmap 分配（25fps 下约 200MB/s）
+                        val bmp = FrameBitmapPool.obtain(w, h)
+                        // 新版本的如果YUV数据的同时，也会把RGB数据写入到RGBFullBuffer中，无需在通过YUV转RGB了
+//                        if (withYuv) {
+//                            LibyuvUtils.I420ToRGBA(mYuvData, mArgbData, w, h)
+//                            val wrap = ByteBuffer.wrap(mArgbData)
+//                            wrap.rewind()
+//                            wrap.position(0)
+//                            bmp.copyPixelsFromBuffer(wrap)
+//                        } else
+
+                        if (w * h * 4 <= MAX_FRAMEBUF) {
+                            val rgb = multipDeviceDecoderVideoInfo?.getRgbFullBuffer()
+                            if (rgb != null) {
+                                rgb.rewind()
+                                bmp.copyPixelsFromBuffer(rgb)
+                            } else {
+                                // bmp 来自复用池，不清空会显示上一帧的旧画面
+                                bmp.eraseColor(0xFF000000.toInt())
                             }
                         } else {
-//                            if(videoDecodeResult == -4 && mAvFrame?.isIFrame() != true){
-//                                continue
-//                            }
-//                            if (avChannel.playMode == PlayMode.PLAY_BACK) {
-//                                if (avChannel.lastAudioPlaybackTimeStamp - (mAvFrame?.timestamp
-//                                        ?: 0) >= 200
-//                                    && avChannel.lastAudioPlaybackTimeStamp >= 0
-//                                    && (mAvFrame?.timestamp ?: 0) > 0
-//                                ) {
-//                                    d("playback audio video droop 000000 ----------  audioTime=${avChannel.lastAudioPlaybackTimeStamp} videoTime=${mAvFrame?.timestamp}")
-//                                    // 如果视频、音频时间戳大于500，则丢弃当前视频帧
-//                                    if (mAvFrame?.isIFrame() != true) {
-//                                        d("playback audio video droop ----------")
-//                                        var isFlag = false
-//                                        while ((avChannel.VideoFrameQueue?.mSize ?: 0) > 0) {
-//                                            ensureActive()
-//                                            mAvFrame = avChannel.VideoFrameQueue?.removeHead()
-//                                            if (avChannel.lastAudioPlaybackTimeStamp - (mAvFrame?.timestamp
-//                                                    ?: 0) >= 200
-//                                                && avChannel.lastAudioPlaybackTimeStamp >= 0
-//                                                && (mAvFrame?.timestamp ?: 0) > 0
-//                                            ) {
-//                                                if (mAvFrame?.isIFrame() == true) {
-//                                                    isFlag = true
-//                                                    avFrameSize = mAvFrame?.frmSize ?: 0
-//                                                    break
-//                                                } else {
-//                                                    lastFrameTimeStamp = mAvFrame!!.timestamp.toLong()
-//                                                    continue
-//                                                }
-//                                            } else {
-//                                                isFlag = true
-//                                                avFrameSize = mAvFrame?.frmSize ?: 0
-//                                                break
-//                                            }
-//                                        }
-//
-//                                        if(!isFlag){
-//                                            continue
-//                                        }
-//                                    }
-//                                }
-//                            }
-
-
-                            d("camera video dataavFrameSize[$avFrameSize],mAvFramep[${mAvFrame == null}]")
-//                            d("playback audio video 3333 avFrameSize=${avFrameSize}")
-                            if (avFrameSize > 0 && isActive) {
-                                out_size[0] = 0
-                                out_width[0] = 0
-                                out_height[0] = 0
-
-                                mAvFrame?.let { avFrame ->
-                                    avChannel?.lastAudioPlaybackTimeStamp = avFrame.timestamp
-                                    val frmData = avFrame.frmData ?: return@let
-                                    val total = frmData.size
-                                    d("frmData [${total}],[$avFrameSize]")
-
-//                                    if(avChannel.playMode == PlayMode.PLAY_BACK){
-
-                                    d("playback audio video time=${avFrame.timestamp} --- mode=${avChannel.playMode}")
-//                                    }
-
-                                    if (total >= avFrameSize) {
-                                        val data = ByteArray(avFrameSize)
-                                        System.arraycopy(frmData, 0, data, 0, avFrameSize)
-
-                                        val _data = ByteArray(avFrameSize)
-                                        System.arraycopy(frmData, 0, _data, 0, avFrameSize)
-                                        d("nCodeId [${avFrame.codec_id}]")
-
-                                        if (avFrame.isIFrame()) {
-                                            d("ddddd 1111")
-                                            if (lastIFrameSize < 0) {
-                                                d("ddddd 2222")
-                                                lastIFrameSize = avFrame.frmSize
-                                            } else if (lastIFrameSize * 2 < avFrame.frmSize || avFrame.frmSize * 2 < lastIFrameSize) {
-                                                d("ddddd 3333  decoderIsInit=${decoderIsInit}")
-                                                //切换的视频分辨率
-                                                if (decoderIsInit) {
-                                                    try {
-                                                        mVideoDecoder?.unfinalize()
-                                                    } catch (e: Exception) {
-                                                        e.printStackTrace()
-                                                    }
-                                                    decoderIsInit = false
-                                                }
-
-                                                d("avcodec_find_decoder -----change I Frame last=${lastIFrameSize}  current=${avFrame.frmSize}")
-                                            }
-
-                                            lastIFrameSize = avFrame.frmSize
-                                        }
-
-                                        if (avFrame.codec_id.toInt() == AVFrame.MEDIA_CODEC_VIDEO_H264
-                                            || avFrame.codec_id.toInt() == AVFrame.MEDIA_CODEC_VIDEO_H265
-                                        ) {
-                                            if (!decoderIsInit) {
-
-                                                mVideoDecoder = VideoDecoder(
-                                                    VideoDecoder.COLOR_FORMAT_BGR32,
-                                                    if (avFrame.codec_id.toInt() == AVFrame.MEDIA_CODEC_VIDEO_H265) 1 else 0,
-                                                    mContext?.get(),
-                                                    avChannel.camera?.getCheckYCount() ?: 100
-                                                )
-                                                mVideoBuffer =
-                                                    ByteBuffer.allocateDirect(MAX_FRAMEBUF)
-                                                mVideoOutBuffer =
-                                                    ByteBuffer.allocateDirect(MAX_FRAMEBUF)
-
-                                                mYuvData = ByteArray(MAX_FRAMEBUF)
-                                                mArgbData = ByteArray(MAX_FRAMEBUF)
-                                                decoderIsInit = true
-                                            }
-                                            mVideoBuffer?.clear()
-                                            if (avFrameSize < MAX_FRAMEBUF) {
-                                                mVideoBuffer?.put(frmData, 0, avFrameSize)
-                                            }
-                                            mVideoBuffer?.flip()
-                                            mVideoOutBuffer?.clear()
-                                            videoDecodeResult = -1
-
-                                            videoDecodeResult = if (withYuv) {
-                                                d("yuv decode 111")
-                                                mVideoDecoder?.decodeWithYUV(
-                                                    mVideoBuffer,
-                                                    avFrameSize,
-                                                    20,
-                                                    mVideoOutBuffer,
-                                                    mYuvData
-                                                ) ?: -1
-                                            } else {
-//                                                d("playback audio video decode")
-                                                mVideoDecoder?.decode(
-                                                    mVideoBuffer,
-                                                    avFrameSize,
-                                                    if (avChannel.playMode == PlayMode.PLAY_BACK) 10 else 20,
-//                                                    20,
-                                                    mVideoOutBuffer
-                                                ) ?: -1
-                                            }
-//                                            d("playback audio video decode videoDecodeResult=${videoDecodeResult}")
-//                                            if(videoDecodeResult == -4){
-//                                                d("C_TAG videoDecodeResult == -4")
-//                                                avChannel.changeQualityStopDecoderVideo(true)
-//                                                isChangeVideoQuality = true
-//                                            }else{
-                                            out_width[0] = mVideoDecoder?.width ?: 0
-                                            out_height[0] = mVideoDecoder?.height ?: 0
-//                                            }
-                                            out_size[0] = out_width[0] * out_height[0] * 2
-
-                                            d("out_size[${out_size[0]}],out_width[${out_width[0]}],out_height[${out_height[0]}]videoDecodeResult=${videoDecodeResult}")
-//                                            d("playback audio video decode out_width=${out_width[0]},out_height[${out_height[0]}]")
-                                            if (out_size[0] > 0 && out_height[0] > 0 && out_width[0] > 0) {
-                                                videoWidth = out_width[0]
-                                                videoHeight = out_height[0]
-
-
-
-                                                d("llastFrameSize[$llastFrameSize],lcurrentFrameSize[$lcurrentFrameSize],llastFrameSize[$llastFrameSize]")
-
-                                                if (llastFrameSize == -1L && lcurrentFrameSize == llastFrameSize) {
-                                                    lcurrentFrameSize = videoWidth.toLong()
-                                                    d("set h264/h265 [$llastFrameSize],lc[$lcurrentFrameSize]")
-                                                }
-                                                llastFrameSize = videoWidth.toLong()
-
-//                                                if (llastFrameSize != lcurrentFrameSize) {
-//                                                    d("reset h264/h265 [${llastFrameSize}],lc[$lcurrentFrameSize]")
-//                                                    llastFrameSize = -1
-//                                                    lcurrentFrameSize = -1
-//
-//                                                    try {
-//                                                        mVideoDecoder?.unfinalize()
-//                                                    } catch (e: Exception) {
-//                                                        e.printStackTrace()
-//                                                    }
-//
-//                                                    decoderIsInit = false
-//                                                }
-
-                                                if (videoWidth > 0 && videoHeight > 0 && videoDecodeResult >= 0) {
-                                                    bmp = Bitmap.createBitmap(
-                                                        videoWidth,
-                                                        videoHeight,
-                                                        Bitmap.Config.ARGB_8888
-                                                    )
-                                                    if (withYuv) {
-                                                        d("yuv decode 222")
-                                                        LibyuvUtils.I420ToRGBA(
-                                                            mYuvData,
-                                                            mArgbData,
-                                                            videoWidth,
-                                                            videoHeight
-                                                        )
-                                                        val wrap = ByteBuffer.wrap(mArgbData)
-                                                        wrap.rewind()
-                                                        wrap.position(0)
-                                                        bmp?.copyPixelsFromBuffer(wrap)
-                                                        d("yuv decode 333")
-                                                    } else {
-//                                                        d("playback audio video decode copyPixelsFromBuffer")
-                                                        if (videoWidth * videoHeight * 4 <= MAX_FRAMEBUF) {
-                                                            i("DecodeVideoJob decode bitmap")
-//                                                            d("playback audio video decode 2222 copyPixelsFromBuffer")
-                                                            mVideoOutBuffer?.let { buffer ->
-//                                                                d("playback audio video decode 333 copyPixelsFromBuffer")
-                                                                bmp?.copyPixelsFromBuffer(buffer)
-                                                            }
-                                                        }
-
-
-                                                    }
-                                                }
-
-                                                if (firstTimeStampFromDevice != 0L
-                                                    && firstTimeStampFromLocal != 0L
-                                                ) {
-                                                    val currentTimeMillis =
-                                                        System.currentTimeMillis()
-
-                                                    val l = currentTimeMillis - t1
-
-                                                    sleepTime =
-                                                        (firstTimeStampFromLocal + (avFrame.timestamp.toLong() - firstTimeStampFromDevice) - l)
-                                                    delayTime = sleepTime * -1L
-
-                                                    if (sleepTime >= 0) {
-                                                        if (avFrame.timestamp.toLong() - lastFrameTimeStamp > 500L) {
-                                                            firstTimeStampFromDevice =
-                                                                avFrame.timestamp.toLong()
-                                                            firstTimeStampFromLocal = l
-                                                            if (sleepTime > 1000) {
-                                                                sleepTime = 33
-                                                            }
-                                                        }
-
-                                                        if (sleepTime > 1000) {
-                                                            sleepTime = 1000
-                                                        }
-                                                        delay(sleepTime)
-                                                    }
-
-                                                    lastFrameTimeStamp = avFrame.timestamp.toLong()
-                                                } else {
-                                                    firstTimeStampFromDevice =
-                                                        avFrame.timestamp.toLong()
-                                                    firstTimeStampFromLocal =
-                                                        System.currentTimeMillis()
-                                                }
-
-                                                avChannel?.videoFPS = (avChannel?.videoFPS ?: 0) + 1
-//                                                emit(bmp)
-//                                                emit(avFrame.timestamp)
-                                                if (videoDecodeResult >= 0) {
-                                                    emit(
-                                                        DecoderVideoInfo(
-                                                            bmp,
-                                                            avFrame.deviceCurrentTime
-                                                        )
-                                                    )
-                                                    avChannel.lastFrame = bmp
-                                                }
-
-                                                if (System.currentTimeMillis() - lastUpdateDispFrmPreSec > 60000) {
-                                                    lastUpdateDispFrmPreSec =
-                                                        System.currentTimeMillis()
-                                                }
-                                            }
-
-//                                            }
-//                                            if (mVideoDecoder?.isFrameReady == true) {
-
-//                                            if (avChannel.recording && LocalRecordHelper.recording) {
-//                                            if (LocalRecordHelper.recording) {
-//                                                LocalRecordHelper.recordVideoFrame(
-//                                                    _data,
-//                                                    avFrameSize,
-//                                                    avFrame.isIFrame()
-//                                                )
-//                                            }
-                                            if (LocalRecordHelper.recording) {
-                                                LocalRecordHelper.recordVideoFrame(
-                                                    _data,
-                                                    avFrameSize,
-                                                    avFrame.isIFrame()
-                                                )
-                                            }
-
-                                        } else if (avFrame.codec_id.toInt() == AVFrame.MEDIA_CODEC_VIDEO_MPEG4) {
-                                            if (!mpegtIsInit) {
-                                                if (frmData.size >= 27) {
-
-                                                    val w =
-                                                        ((frmData[23].toInt()) and 0xF shl 9) or (frmData[24].toInt() and 0xff shl 1) or (frmData[25].toInt() and 0x80 shr 7)
-
-                                                    val h =
-                                                        (frmData[25].toInt() and 0x3f shl 7) or (frmData[26].toInt() and 0xFE shr 1)
-
-//                                                DecMpeg4.InitDecoder(w, h)
-                                                    mpegtIsInit = true
-                                                }
-                                            }
-                                            if (mpegtIsInit) {
-                                                DecMpeg4.Decode(
-                                                    avFrame.frmData,
-                                                    avFrameSize,
-                                                    bufOut,
-                                                    out_size,
-                                                    out_width,
-                                                    out_height
-                                                )
-                                            }
-                                        }
-
-                                    }
-                                }
-                            }
-                            mAvFrame?.frmData = null
+                            bmp.eraseColor(0xFF000000.toInt())
                         }
+
+                        // 音视频同步：增量式节奏控制（相邻帧的设备时间戳差 ↔ 本地时间差）。
+                        // 只做「平滑」，不做「追赶」：落后时靠丢帧（上面的积压分支）解决，
+                        // 等待永远解决不了落后，只会让积压更严重。
+                        val now = SystemClock.uptimeMillis()
+                        val frameTs = mAvFrame.timestamp.toLong()
+                        val deltaTs = frameTs - lastFrameTs
+                        if (lastFrameTs == 0L || deltaTs <= 0L || deltaTs > MAX_FRAME_TS_JUMP_MS) {
+                            // 首帧 / 时间戳回绕 / 设备校时跳变：直接对齐，不等待
+                            lastFrameTs = frameTs
+                            lastFrameLocal = now
+                            lastSleepTime = 0L
+                        } else {
+                            val sleepTime = (lastFrameLocal + deltaTs) - now
+                            lastSleepTime = sleepTime
+                            // 关键：队列里已有积压时绝不睡眠。
+                            // 积压说明我们比设备慢，再睡只会越积越多；
+                            // 睡眠量还必须有上限，让异常时间戳最多造成一帧的抖动。
+                            if (sleepTime > 0 && queue.mSize <= 1) {
+                                delay(sleepTime.coerceAtMost(MAX_FRAME_SLEEP_MS))
+                            }
+                            lastFrameTs = frameTs
+                            // 用「实际播放时刻」推进基准，避免误差累积
+                            lastFrameLocal = SystemClock.uptimeMillis()
+                        }
+
+                        // ★ 绝对延迟探测：设备/SDK 攒数据后成批吐出时，上面的增量节奏
+                        // 依然认为「帧间隔均匀」，会一直播放旧画面。
+                        // 这里用每帧独立的 offset = 到达时刻 - 设备时间戳，
+                        // 10s 滑动窗口的最小值作基线，超出阈值才追帧。
+                        val recvLocal =
+                            if (mAvFrame.recvLocalTime > 0L) mAvFrame.recvLocalTime else now
+                        val offset = recvLocal - frameTs
+                        if (arrMinOffsetAt == 0L || now - arrMinOffsetAt >= ARR_BASELINE_WINDOW_MS) {
+                            arrMinOffsetAt = now
+                            arrMinOffset = offset
+                        } else if (offset < arrMinOffset) {
+                            arrMinOffset = offset
+                        }
+                        lastArrLagMs = offset - arrMinOffset
+                        if (lastArrLagMs > SDK_LAG_CATCHUP_MS) {
+                            if (arrLagViolationSince == 0L) arrLagViolationSince = now
+                        } else {
+                            arrLagViolationSince = 0L
+                        }
+                        // ★ 必须「持续超阈值」才请求 511：
+                        // 单帧晚到几百毫秒是网络抖动，会自己恢复；
+                        // 一超阈值就发 511，设备要重编码 I 帧并停推 2~3s，
+                        // 等于把一次短暂抖动放大成数秒卡顿（实测延迟 900ms → 1500ms）。
+                        if (arrLagViolationSince != 0L &&
+                            now - arrLagViolationSince >= ARR_CATCHUP_SUSTAIN_MS &&
+                            now - lastArrLagCatchUpAt >= ARR_CATCHUP_COOLDOWN_MS
+                        ) {
+                            lastArrLagCatchUpAt = now
+                            arrLagViolationSince = 0L
+                            d(
+                                "arrival lag ${lastArrLagMs}ms sustained, (offset=$offset" +
+                                        " base=$arrMinOffset queue=${queue.mSize}) → request I frame"
+                            )
+                            // 只请求 511，不动解码状态：
+                            // 设备响应后会推新 I 帧，SDK 里滞留的旧数据由接收线程
+                            // 全速读掉，比「清缓冲 + 断流数秒」温和得多。
+                            avChannel?.requestCatchUp = true
+                            arrMinOffsetAt = now
+                            arrMinOffset = offset
+                            lastArrLagMs = 0L
+                        }
+                        avChannel?.videoFPS = (avChannel?.videoFPS ?: 0) + 1
+                        decodedInWindow++
+
+                        dispatcher.postFrameData(
+                            avChannel?.mChannel ?: -1,
+                            bmp,
+                            mAvFrame.deviceCurrentTime
+                        )
+                        avChannel.lastFrame = bmp
                     }
 
-                }
-
-                if (decoderIsInit) {
-                    try {
-                        mVideoDecoder?.unfinalize()
-                    } catch (e: Exception) {
-                        e.printStackTrace()
+                    if (LocalRecordHelper.recording
+                        && LocalRecordHelper.isRecordingOwner(avChannel)
+                    ) {
+                        LocalRecordHelper.recordVideoFrame(
+                            _data,
+                            avFrameSize,
+                            mAvFrame.isIFrame()
+                        )
                     }
                 }
 
-                mVideoBuffer?.clear()
-                mVideoOutBuffer?.clear()
-                mVideoBuffer = null
-                mVideoOutBuffer = null
-                mVideoDecoder = null
-
-                bufOut = null
-
-                if (mpegtIsInit) {
-                    DecMpeg4.UninitDecoder()
+                AVFrame.MEDIA_CODEC_VIDEO_MPEG4 -> {
+                    if (!isMpeg4Init && frmData.size >= 27) {
+                        val w = ((frmData[23].toInt() and 0xF) shl 9) or
+                                ((frmData[24].toInt() and 0xFF) shl 1) or
+                                ((frmData[25].toInt() and 0x80) shr 7)
+                        val h = ((frmData[25].toInt() and 0x3F) shl 7) or
+                                ((frmData[26].toInt() and 0xFE) shr 1)
+                        d("mpeg4 init w=$w h=$h")
+                        isMpeg4Init = true
+                    }
+                    if (isMpeg4Init) {
+                        DecMpeg4.Decode(
+                            frmData,
+                            avFrameSize,
+                            mpeg4OutBuf,
+                            mpeg4OutSize,
+                            mpeg4OutW,
+                            mpeg4OutH
+                        )
+                    }
                 }
 
-                avChannel?.VideoFrameQueue?.removeAll()
+                else -> {
+                    // 其他 codec 暂不处理
+                }
+            }
 
-            }.flowOn(Dispatchers.IO)
-                .catch {
-                    e("DecodeVideoJob catch -----")
+            mAvFrame.frmData = null
+
+            // ---- 1s 状态日志：观察延迟是在 SDK 缓存还是 App 队列里累积 ----
+            val nowUp = SystemClock.uptimeMillis()
+            if (nowUp - logAt >= 1000L) {
+                val wallNow = System.currentTimeMillis()
+                // 设备时间只有是 epoch 时间（已联网校时）时，差值才是真正的端到端延迟
+                val endToEnd = if (mAvFrame.deviceCurrentTime > 1_500_000_000_000L) {
+                    "${wallNow - mAvFrame.deviceCurrentTime}"
+                } else {
+                    "n/a"
                 }
-                .collect {
-                    iavChannelStatus?.onAVChannelReceiverFrameData(
-                        avChannel?.mChannel ?: -1,
-                        it.bitmap
-                    )
-                    iavChannelStatus?.onAVChannelReceiverFrameData(
-                        avChannel?.mChannel ?: -1,
-                        it.bitmap,
-                        it.time
-                    )
+                d(
+                    "decode fps=$decodedInWindow queue=${queue.mSize}" +
+                            " lagMs=$lastSleepTime arrLagMs=$lastArrLagMs" +
+                            " dropped=$droppedTotal" +
+                            " frmNo=${mAvFrame.frmNo} devTime=${mAvFrame.deviceCurrentTime}" +
+                            " localNow=$wallNow endToEnd=$endToEnd"
+                )
+                decodedInWindow = 0
+                logAt = nowUp
+            }
+
+            // ---- 周期性兜底检查 ----
+            // 只在「有积压 且 队列里确实存在可跳转的 I 帧」时才动作：
+            // 队列为空说明数据还没到，丢帧/清缓存都追不回来；
+            // 队列里没有 I 帧时丢帧只会让画面定格，不如继续正常解码。
+            if (nowUp - lastLagCheckAt >= LAG_CHECK_INTERVAL_MS) {
+                lastLagCheckAt = nowUp
+                if (queue.mSize > MAX_VIDEO_BACKLOG_FRAMES) {
+                    val dropped = queue.dropToLatestIFrame()
+                    if (dropped > 0) {
+                        droppedTotal += dropped
+                        isWaitIFrame = true
+                        d("periodic lag check: queue=${queue.mSize} lagMs=$lastSleepTime drop=$dropped → catch up")
+                    }
                 }
+            }
+        }
+    }
+
+    private fun ensureDecoder(codecId: Int): Boolean {
+        if (multipDeviceDecoderVideoInfo != null) return true
+        e("ensureDecoder creating codec=$codecId")
+        return runCatching {
+            multipDeviceDecoderVideoInfo = MultiDeviceDecoder(
+                avChannel?.camera?.uid ?: "",
+                MultiDeviceDecoder.COLOR_FORMAT_RGBA,
+                if (codecId == AVFrame.MEDIA_CODEC_VIDEO_H265) 1 else 0,
+                false
+            )
+            mVideoBuffer = ByteBuffer.allocateDirect(MAX_FRAMEBUF)
+            mYuvData = ByteArray(MAX_FRAMEBUF)
+            mArgbData = ByteArray(MAX_FRAMEBUF)
+            e("ensureDecoder created ok")
+            true
+        }.getOrElse {
+            e("ensureDecoder fail codec=$codecId err=${it.message}", it)
+            releaseDecoder()
+            false
+        }
+    }
+
+    private fun releaseDecoder() {
+        e("releaseDecoder")
+        runCatching { multipDeviceDecoderVideoInfo?.release() }.onFailure {
+            e("releaseDecoder error", it)
+        }
+        multipDeviceDecoderVideoInfo = null
+        mVideoBuffer?.clear()
+        mVideoBuffer = null
+        mYuvData = null
+        mArgbData = null
+    }
+
+    private fun cleanup() {
+        e("stop decode cleanup")
+        isRunning = false
+
+        releaseDecoder()
+
+        if (isMpeg4Init) {
+            runCatching { DecMpeg4.UninitDecoder() }
+            isMpeg4Init = false
         }
 
+        avChannel?.VideoFrameQueue?.removeAll()
 
+        // 停止解码后释放复用池，避免缓存帧长期占用内存
+        FrameBitmapPool.clear()
+
+        d("decode cleanup done")
+        Handler(Looper.getMainLooper()).post { dispatcher.release() }
     }
 
     fun stop() {
+        e("stop decode")
         isRunning = false
+        scope?.cancel()
+        scope = null
+        runJob = null
     }
 
     fun setChangeVideoQuality(changeVideoQuality: Boolean) {
-        Liotc.d("AvChannel", "changeQualityStopDecoderVideo: decode ")
+        Liotc.d("AvChannel", "changeQualityStopDecoderVideo: decode $changeVideoQuality")
         isChangeVideoQuality = changeVideoQuality
     }
 
-
     private fun d(msg: String) {
-        Liotc.d(TAG, "$msg   uid[${avChannel?.uid}]")
+        vLog(TAG, "$msg uid[${avChannel?.uid}]")
     }
 
-    private fun i(msg: String) {
-        Liotc.i(TAG, "$msg   uid[${avChannel?.uid}]")
-    }
-
-    private fun e(msg: String) {
-        Liotc.e(TAG, "$msg   uid[${avChannel?.uid}]")
+    private fun e(msg: String, t: Throwable? = null) {
+        vErr(TAG, "$msg uid[${avChannel?.uid}] error=${t?.message} $msg")
     }
 }
 
-internal class DecoderVideoInfo(val bitmap: Bitmap?, val time: Long)
+// ===========================================================================
+// 录像帮助类（单路录像）
+// ===========================================================================
 
-/**录像帮助类*/
 internal object LocalRecordHelper {
-
 
     private val TAG = "LocalRecordHelper"
     private val mLocalRecord: LocalRecording by lazy { LocalRecording() }
@@ -1114,21 +1249,28 @@ internal object LocalRecordHelper {
 
     private var fileName: String? = null
 
-    //仅模块内可见的属性
+    @Volatile
     internal var recording = false
 
+    @Volatile
     private var startRecording = false
 
-    //是否可以录像了
+    @Volatile
     internal var canRecording = false
 
     private var mRecordJob: Job? = null
-
     private var runJob: Job? = null
     private var mRecordTime = 0
 
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+    @Volatile
     private var isSetAudioEnvironment = false
 
+    internal fun isRecordingOwner(avChannel: AVChannel?): Boolean {
+        if (!recording || avChannel == null) return false
+        return mAvChannel?.get() === avChannel
+    }
 
     @Synchronized
     fun startRecord(
@@ -1146,7 +1288,7 @@ internal object LocalRecordHelper {
         }
 
         if (name.isNullOrEmpty()) {
-            d(TAG, "don't record because context file is null [$name]")
+            d(TAG, "don't record because file name is null [$name]")
             onResultCallback?.onResult(RecordStatus.FILE_NAME_ILLEGAL)
             return
         }
@@ -1156,24 +1298,29 @@ internal object LocalRecordHelper {
                     && avChannel.codeId != AVFrame.MEDIA_CODEC_VIDEO_MJPEG
                     && avChannel.codeId != AVFrame.MEDIA_CODEC_VIDEO_MPEG4)
         ) {
-            d(TAG, "don't record because avChannel is null [${avChannel?.codeId}]")
+            d(TAG, "don't record because avChannel codec null [${avChannel?.codeId}]")
             onResultCallback?.onResult(RecordStatus.VIDEO_CODEC_NULL)
             return
         }
 
+        if (recording) {
+            d(TAG, "have a video recording, reject new one from uid[${avChannel.uid}]")
+            onResultCallback?.onResult(RecordStatus.HAD_RECORDING)
+            return
+        }
 
         fileName = name
         mContext = WeakReference(context)
         mAvChannel = WeakReference(avChannel)
 
-        startRecord(
+        startRecordInternal(
             if (width == 0) 1280 else width,
             if (height == 0) 720 else height,
             onResultCallback
         )
     }
 
-    private fun startRecord(
+    private fun startRecordInternal(
         width: Int,
         height: Int,
         onResultCallback: OnResultCallback<RecordStatus>?
@@ -1183,7 +1330,7 @@ internal object LocalRecordHelper {
             onResultCallback?.onResult(RecordStatus.HAD_RECORDING)
             return
         }
-        d(TAG, "startRecord [$width，$height]")
+
         val codeId = when (mAvChannel?.get()?.codeId) {
             AVFrame.MEDIA_CODEC_VIDEO_H264 -> AVFrame.MEDIA_CODEC_VIDEO_H264
             AVFrame.MEDIA_CODEC_VIDEO_H265 -> AVFrame.MEDIA_CODEC_VIDEO_H265
@@ -1201,134 +1348,100 @@ internal object LocalRecordHelper {
             onResultCallback?.onResult(RecordStatus.FILE_NAME_ILLEGAL)
             return
         }
+
         isSetAudioEnvironment = false
-//            delay(200L)
-        mRecordJob = GlobalScope.launch(Dispatchers.Main) {
-            flow {
+
+        mRecordJob = scope.launch {
+            try {
                 recording = true
-//                if ((mAvChannel?.get()?.SID ?: -1) > 0) {
-//                    mAvChannel?.get()?.IOCtrlQueue?.Enqueue(
-//                        AVIOCTRLDEFs.IOTYPE_USER_IPCAM_START,
-//                        Packet.intToByteArray_Little(0)
-//                    )
-//                }
-                //开启录像要开启音频接收
+
                 mAvChannel?.get()?.let { avChannel ->
                     avChannel.setAudioTrackStatus(mContext?.get(), avChannel.audioPlayStatus, true)
                 }
-//                delay(500)
+
                 if (codeId == AVFrame.MEDIA_CODEC_VIDEO_H265) {
-                    var delaycount = 0
-                    while (!canRecording) {
+                    var delayCount = 0
+                    while (!canRecording && delayCount < 700) {
                         delay(5)
-                        delaycount++
-                        if (delaycount > 700) {
-                            break
-                        }
+                        delayCount++
                     }
                 }
-
 
                 if (recording && isActive) {
-                    d(TAG, "startRecord width[$width],height[$height] 1")
                     mLocalRecord.setRecorderVideoTrack(width, height)
-                    d(TAG, "startRecord width[$width],height[$height] 2,codeId[$codeId]")
                     mLocalRecord.startRecording(codeId, fileName, true)
-                    d(TAG, "startRecord width[$width],height[$height],[$codeId],[$fileName] 3")
                     startRecording = true
                     mRecordTime = 0
-                    emit(1)
-                }
 
-            }.flowOn(Dispatchers.IO)
-                .collect {
-                    onResultCallback?.onResult(RecordStatus.RECORDING)
-                    mAvChannel?.get()?.iavChannelStatus?.onAVChannelRecordStatus(
-                        RecordStatus.RECORD_START,
-                        fileName, 0
-                    )
-                    startRecordTime()
-                }
-        }
-
-
-    }
-
-    private fun startRecordTime() {
-        if (runJob?.isActive != true) {
-            runJob?.cancel()
-            runJob = null
-            runJob = GlobalScope.launch(Dispatchers.Main) {
-                flow {
-                    while (recording && isActive) {
-                        emit(1)
-                        delay(1000L)
-                    }
-                }.flowOn(Dispatchers.IO)
-                    .collect {
+                    withContext(Dispatchers.Main) {
+                        onResultCallback?.onResult(RecordStatus.RECORDING)
                         mAvChannel?.get()?.iavChannelStatus?.onAVChannelRecordStatus(
-                            RecordStatus.RECORDING,
-                            fileName, mRecordTime++
+                            RecordStatus.RECORD_START,
+                            fileName,
+                            0
                         )
+                        startRecordTime()
                     }
+                }
+            } catch (e: CancellationException) {
+                d(TAG, "record job cancelled")
+            } catch (e: Exception) {
+                e(TAG, "record job crashed ${e.message}")
             }
         }
     }
 
+    private fun startRecordTime() {
+        if (runJob?.isActive == true) return
+        runJob?.cancel()
+        runJob = scope.launch {
+            while (recording && isActive) {
+                mAvChannel?.get()?.iavChannelStatus?.onAVChannelRecordStatus(
+                    RecordStatus.RECORDING,
+                    fileName,
+                    mRecordTime++
+                )
+                delay(1000L)
+            }
+        }
+    }
 
     internal fun setParseBuffer(data: ByteArray?) {
-        val avchannel = mAvChannel?.get()
-//        if (avchannel == null || !avchannel.recording || !recording) {
-        if (avchannel == null || !recording) {
-            return
-        }
-
-        if (data == null) {
-            return
-        }
-        d(TAG, "startRecord setParseBuffer")
-        if (recording) {
-            mLocalRecord.setParserBuffer(data)
-        }
+        if (!recording || data == null) return
+        mLocalRecord.setParserBuffer(data)
     }
 
     internal fun recordVideoFrame(data: ByteArray?, size: Int, isIFrame: Boolean) {
-        if (data == null) {
-            return
-        }
-        d(TAG, "startRecord recordVideoFrame [$size],[$isIFrame],[$startRecording]")
-        if (recording) {
-            mLocalRecord.recordVideoFrame(data, size, isIFrame)
-        }
+        if (data == null || !recording) return
+        mLocalRecord.recordVideoFrame(data, size, isIFrame)
     }
 
     internal fun setAudioEnvironment(samplerate: Int, channel: Int, databits: Int) {
-        d(
-            TAG,
-            "startRecord setAudioEnvironment[$samplerate],channel[$channel]，databits[$databits],[$recording] "
-        )
         if (recording && !isSetAudioEnvironment) {
-//        if (!isSetAudioEnvironment) {
             isSetAudioEnvironment = true
             mLocalRecord.setAudioEnvironment(samplerate, channel, databits)
         }
     }
 
     internal fun recodeAudioFrame(data: ByteArray?, size: Int, length: Int) {
-        if (data == null || !recording || data.size < size) {
-            return
-        }
-        d(
-            TAG,
-            "startRecord recodeAudioFrame[$size],channel[$length],[$recording],[$startRecording] "
-        )
-        if (recording) {
-            mLocalRecord.recodeAudioFrame(data, size, length)
-        }
+        if (data == null || !recording || data.size < size) return
+        mLocalRecord.recodeAudioFrame(data, size, length)
     }
 
-    internal fun stopRecord() {
-        d(TAG, "stopRecord 111")
+    @Synchronized
+    internal fun stopRecord(avChannel: AVChannel? = null) {
+        if (!recording && !startRecording) {
+            d(TAG, "stopRecord ignored, not recording")
+            return
+        }
+
+        val owner = mAvChannel?.get()
+        if (avChannel != null && owner != null && avChannel !== owner) {
+            d(TAG, "stopRecord ignored, uid[${avChannel.uid}] is not owner uid[${owner.uid}]")
+            return
+        }
+
+        d(TAG, "stopRecord 111 uid[${owner?.uid}]")
 
         canRecording = false
 
@@ -1338,49 +1451,44 @@ internal object LocalRecordHelper {
         recording = false
         startRecording = false
         mLocalRecord.stopRecording()
+
         runJob?.cancel()
         runJob = null
-        d(TAG, "stopRecord 222")
 
-        //开启录像要开启音频接收
-        mAvChannel?.get()?.let { avChannel ->
-            avChannel.setAudioTrackStatus(mContext?.get(), avChannel.audioPlayStatus, false)
+        owner?.let {
+            it.setAudioTrackStatus(mContext?.get(), it.audioPlayStatus, false)
         }
 
-        mAvChannel?.get()?.iavChannelStatus?.onAVChannelRecordStatus(
+        owner?.iavChannelStatus?.onAVChannelRecordStatus(
             RecordStatus.RECORD_STOP,
             fileName,
             mRecordTime
         )
-        d(TAG, "stopRecord 333")
+
         mRecordTime = 0
         mContext?.clear()
+        mContext = null
         mAvChannel?.clear()
+        mAvChannel = null
         fileName = null
         isSetAudioEnvironment = false
-        d(TAG, "stopRecord")
+
+        d(TAG, "stopRecord 222")
     }
 
     private fun d(tag: String, msg: String) {
-        Liotc.d(tag, msg)
-    }
-
-    private fun i(tag: String, msg: String) {
-        Liotc.i(tag, msg)
+        vLog(tag, msg)
     }
 
     private fun e(tag: String, msg: String) {
-        Liotc.e(tag, msg)
+        vErr(tag, msg)
     }
-
 }
 
-/**
- *视频分辨率
- * 有些设备是没有FHD清晰度的，所以FHD代表DH，SMOOTH还是SMOOTH，其他的代表SD
- * FHD不管是在支持FHD的设备，还是在不支持FHD的设备上，代表的都是最搞得清晰度；SMOOTH也一样.
- */
+// ===========================================================================
+// 视频分辨率
+// ===========================================================================
+
 enum class VideoQuality(val value: Int) {
     FHD(1), HD(2), SD(3), SSD(4), SMOOTH(5)
 }
-

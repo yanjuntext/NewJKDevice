@@ -15,17 +15,18 @@ import com.tutk.bean.TSupportStream
 import com.tutk.bean.TTimeZone
 import com.tutk.io.*
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import java.lang.ref.WeakReference
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.locks.ReentrantLock
-import kotlin.random.Random
 
 /**
  * @Author: wangyj
  * @CreateDate: 2021/9/8
- * @Description:==
+ * @Description: Camera 门面
  */
 const val IOTC_CONNECT_ING = 9999
 
@@ -34,16 +35,12 @@ open class Camera(
     var psw: String,
     var viewAccount: String = "admin",
     var newDevice: Boolean = false,
-    //音频PCM格式的大小是否固定在800
     var isPcmAudioRecvSize800: Boolean = false
-) :
-    IAVChannelListener {
+) : IAVChannelListener {
 
     private val TAG = "IOTCamera"
 
-
     companion object {
-
         private var LICENSE_KEY =
             "AQAAAJcKNzG79jf0NVVLoZosyh0i7HZI145TDmu1i1i3wPJpFTzRiwx9TjiFmZqrFKW2X3brFrwHlnlFfxMJUdsAN5icYfMtNTRIGWOCHbf4E8src24NXxEz2r4Ti6tL4Kp2T4fzfWc5uLuqr0UG6ufEDWchSHBJMA+viECzPXMzAzH/al2k4sCDEVbd7wKHOF/3tQIXPuQA6ac6ZA=="
 
@@ -53,7 +50,6 @@ open class Camera(
         var PORTRAIT_ORIENTATION = 1
         var LANDS_ORIENTATION = 2
 
-        private var mCameraCount = 0
         private var mAtoCameraCount = AtomicInteger(0)
         private var mDefaultMaxCameraLimit = 8
 
@@ -77,16 +73,9 @@ open class Camera(
         const val EXTRA_EVENT_RDSENDER = 14
         const val EXTRA_EVENT_LOCAL_RECORD = 15
         const val EXTRA_EVENT_HAD_CLEAN_VIDEOBUF = 16
-
-        //开始本地录像
         const val EXTRA_EVENT_LOCAL_START_RECORD = 17
-
-        //关闭本地录像
         const val EXTRA_EVENT_LOCAL_STOP_RECORD = 18
-
-
         const val EXTRA_EVENT_LOCAL_RECORD_READY = 1
-
 
         const val CONNECTION_STATE_CLIENT_S_DEV_ISSLEEP = 0x9500
         const val CONNECTION_STATE_CLIENT_S_ROUSEING = 0x9501
@@ -107,31 +96,24 @@ open class Camera(
         const val WAKEUP_RESULT_CLIENT_S_WAKEUP_20TIMES_UPDATESTATUS = 0x9608
         var WAKEUP_CONNECT_MODE = 3
 
-        const val RECONNECT_TIMES = 3
-
-
-        const val MAX_CONNECTED_TIMEOUT_OWL = 180 //3min = 180s
-
         internal var IS_CHECK = true
-
         internal var checkYCount = 100
 
-        /**
-         * tutk 库的key
-         * 如果不使用默认的key,请在@link{}之前调用
-         */
+        /** 重连次数上限 */
+        private const val MAX_RECONNECT_TIMES = 3
+
+        /** 连接保持检查间隔 */
+        private const val SESSION_CHECK_INTERVAL_MS = 30000L
+
         fun setTutkKey(key: String) {
             LICENSE_KEY = key
         }
 
-        /**
-         * 初始计
-         */
         @Synchronized
         fun init(): Int {
             var ret = 0
             val isInited = mAtoCameraCount.get()
-            Liotc.i("Camera", "init cameraCount=[$mCameraCount],isInited=[$isInited]")
+            Liotc.i("Camera", "init isInited=[$isInited]")
             if (isInited == 0) {
                 val port: Int = (10000 + System.currentTimeMillis() % 10000).toInt()
                 val ley_ret = TUTKGlobalAPIs.TUTK_SDK_Set_License_Key(LICENSE_KEY)
@@ -140,40 +122,28 @@ open class Camera(
                 IOTCAPIs.IOTC_Setup_Session_Alive_Timeout(10)
                 ret = IOTCAPIs.IOTC_Initialize2(port)
                 IOTCAPIs.IOTC_WakeUp_Setup_Auto_WakeUp(1)
-
                 Liotc.i("Camera", "init IOTC_Initialize2() returns=[$ret]")
+                if (ret < 0) return ret
 
-                if (ret < 0) {
-                    return ret
-                }
                 ret = RDTAPIs.RDT_Initialize()
                 Liotc.i("Camera", "init RDT_Initialize() returns=[$ret]")
 
                 ret = AVAPIs.avInitialize(mDefaultMaxCameraLimit * 16)
-
-                if (ret < 0) {
-                    return ret
-                }
+                if (ret < 0) return ret
                 mAtoCameraCount.set(1)
             }
             return ret
         }
 
-        /**
-         * 释放资源
-         */
         @Synchronized
         fun uninit(): Int {
             var ret = 0
             val isInit = mAtoCameraCount.get()
             Liotc.i("Camera", "uninit isInit=[$isInit]")
             if (isInit == 1) {
-                //说明初始化成功过
                 RDTAPIs.RDT_DeInitialize()
-
                 ret = AVAPIs.avDeInitialize()
                 Liotc.i("Camera", "uninit AVAPIs.avDeInitialize() resule=[$ret]")
-
                 ret = IOTCAPIs.IOTC_DeInitialize()
                 Liotc.i("Camera", "uninit IOTCAPIs.IOTC_DeInitialize() resule=[$ret]")
                 mAtoCameraCount.set(0)
@@ -183,27 +153,19 @@ open class Camera(
 
         private val mLanSearchLock = ReentrantLock()
 
-        /**
-         * 局域网搜索UID
-         * @Description:进行局域网搜索设备时，请先进行初始化，调用 {@link #init()}
-         * @param time 搜索时间 毫秒
-         * */
         fun SearchLAN(time: Int = 2500): Array<st_LanSearchInfo?>? {
             if (mAtoCameraCount.get() == 0) {
-                //未进行初始化
                 throw RuntimeException("Camera no init,please init camera")
             }
             mLanSearchLock.lock()
-            val num = IntArray(1)
-            var result: Array<st_LanSearchInfo?>? = null
-            result = IOTCAPIs.IOTC_Lan_Search(num, time)
-            mLanSearchLock.unlock()
-            return result
+            return try {
+                val num = IntArray(1)
+                IOTCAPIs.IOTC_Lan_Search(num, time)
+            } finally {
+                mLanSearchLock.unlock()
+            }
         }
 
-        /**
-         * Camera 最大同时运行个数
-         */
         fun setMaxCameraLimit(limit: Int) {
             mDefaultMaxCameraLimit = limit
         }
@@ -217,127 +179,157 @@ open class Camera(
         }
     }
 
-    private val mAVChannels = mutableListOf<AVChannel>()
+    // ---------------------------------------------------------------------
+    // 线程安全容器
+    // ---------------------------------------------------------------------
+    private val mAVChannels = CopyOnWriteArrayList<AVChannel>()
+    private val mOnSessionChannelCallbacks = CopyOnWriteArrayList<OnSessionChannelCallback>()
+    private val mOnIOCallbacks = CopyOnWriteArrayList<OnIOCallback>()
+    private val mOnFrameCallbacks = CopyOnWriteArrayList<OnFrameCallback>()
+    private val mOnExtraCallbacks = CopyOnWriteArrayList<OnExtraCallback>()
+    private val mIAVChannelRecordStatus = CopyOnWriteArrayList<IAVChannelRecordStatus>()
+    private val mSendFileStatusCallbacks = CopyOnWriteArrayList<IVSendFileCallback>()
+    private val mDownloadFileStatusCallbacks = CopyOnWriteArrayList<IVDownloadFileCallback>()
 
-    //通道监听
-    private val mOnSessionChannelCallbacks: MutableList<OnSessionChannelCallback> = mutableListOf()
-
-    //IO命令监听
-    private val mOnIOCallbacks: MutableList<OnIOCallback> = mutableListOf()
-
-    //帧命令监听
-    private val mOnFrameCallbacks: MutableList<OnFrameCallback> = mutableListOf()
-
-    //其他命令监听
-    private val mOnExtraCallbacks: MutableList<OnExtraCallback> = mutableListOf()
-
-    //硬解码接口
     private var mIVOTCListener: IVRegisterIOTCListener? = null
 
-    private var mIAVChannelRecordStatus: MutableList<IAVChannelRecordStatus> = mutableListOf()
-
-    //IOTCAPIs.IOTC_Get_SessionID()  session id
+    // ---- Session 状态 ----
+    @Volatile
     private var nGSID = -1
+
+    @Volatile
     private var mSID = -1
+
+    @Volatile
     private var mSessionMode = -1
 
+    @Volatile
+    private var connecting = false
+
+    // ---- 文件传输状态 ----
+    @Volatile
     private var mSendFileContext: WeakReference<Context?>? = null
+    @Volatile
     private var mSendFile: String? = null
+    @Volatile
     private var mSendFileUri: Uri? = null
+    @Volatile
     private var mAvSendFileChannel: Int? = null
 
+    @Volatile
     private var mDownloadFileContext: WeakReference<Context?>? = null
+    @Volatile
     private var mDownloadDstFile: String? = null
+    @Volatile
     private var mDownloadDstUri: Uri? = null
+    @Volatile
     private var mDownloadSrcFile: String? = null
+    @Volatile
     private var mAvDownloadFileChannel: Int? = null
 
-
-    private var mSendFileStatusCallbacks: MutableList<IVSendFileCallback?> = mutableListOf()
-
-    private var mDownloadFileStatusCallbacks: MutableList<IVDownloadFileCallback?> = mutableListOf()
-
     private val mSupportStreamList = mutableListOf<TSupportStream>()
+
+    @Volatile
     private var mTTimeZone: TTimeZone? = null
 
     var onAudioListener: OnAudioListener? = null
 
-
-    private val OPT_RECONNECT = 1024
-
-    private val handler = object : Handler(Looper.myLooper()!!) {
-        override fun handleMessage(msg: Message) {
-            super.handleMessage(msg)
-            when (msg.what) {
-                OPT_AVChannelRecv -> {
-                    d("Monitor", "onAVChannelRecv broadCameraReceiverIOCtrlData handler")
-                    //val bundle = Bundle()
-                    //        bundle.putInt("channel",channel)
-                    //        bundle.putInt("type",type)
-                    //        bundle.putByteArray("data",data)
-                    //        message.what = OPT_AVChannelRecv
-                    val bundle = msg.data
-                    val channel = bundle.getInt("channel")
-                    val type = bundle.getInt("type")
-                    val data = bundle.getByteArray("data")
-                    broadCameraReceiverIOCtrlData(channel, type, data)
-                }
-
-                OPT_RECONNECT -> {
-                    val obj = msg.obj
-                    if (obj is Long) {
-                        connect(Camera.DEFAULT_AV_CHANNEL, "admin", obj)
-                    }
-                }
-            }
-
-        }
-    }
-
-    /**
-     * 重连间隔  ms
-     * if[mReconnectTime] is 0,means not to reconnect automatically
-     */
+    @Volatile
     private var mReconnectTime = 0L
 
     fun setReconnectTime(reconnectTime: Long) {
         mReconnectTime = reconnectTime
     }
 
-    /*----------------------------------通道命令------------------------------------------*/
+    private val OPT_RECONNECT = 1024
+
+    private val handler = object : Handler(Looper.getMainLooper()) {
+        override fun handleMessage(msg: Message) {
+            super.handleMessage(msg)
+            if (msg.what == OPT_RECONNECT) {
+                val obj = msg.obj
+                if (obj is Long) {
+                    connect(DEFAULT_AV_CHANNEL, "admin", obj)
+                }
+            }
+        }
+    }
+
+    /*------------------------------- 注册/反注册 -------------------------------*/
+
     fun registerSessionChannelCallback(callback: OnSessionChannelCallback?) {
         callback ?: return
-        val iterator = mOnSessionChannelCallbacks.iterator()
-        while (iterator.hasNext()) {
-            val next = iterator.next()
-            if (next == callback) {
-                return
-            }
-        }
-        mOnSessionChannelCallbacks.add(callback)
+        mOnSessionChannelCallbacks.addIfAbsent(callback)
     }
-
     fun unregisterSessionChannelCallback(callback: OnSessionChannelCallback?) {
         callback ?: return
-        val iterator = mOnSessionChannelCallbacks.iterator()
-        while (iterator.hasNext()) {
-            val next = iterator.next()
-            if (next == callback) {
-                iterator.remove()
-                return
-            }
-        }
+        mOnSessionChannelCallbacks.remove(callback)
+    }
+    fun clearSessionChannelCallback() { mOnSessionChannelCallbacks.clear() }
+
+    fun registerIOCallback(callback: OnIOCallback?) {
+        callback ?: return
+        mOnIOCallbacks.addIfAbsent(callback)
+    }
+    fun unregisterIOCallback(callback: OnIOCallback?) {
+        callback ?: return
+        mOnIOCallbacks.remove(callback)
+    }
+    fun clearIOCallback() { mOnIOCallbacks.clear() }
+
+    fun registerFrameCallback(callback: OnFrameCallback?) {
+        callback ?: return
+        mOnFrameCallbacks.addIfAbsent(callback)
+    }
+    fun unregisterFrameCallback(callback: OnFrameCallback?) {
+        callback ?: return
+        mOnFrameCallbacks.remove(callback)
+    }
+    fun clearFrameCallback() { mOnFrameCallbacks.clear() }
+
+    fun registerExtraCallback(callback: OnExtraCallback?) {
+        callback ?: return
+        mOnExtraCallbacks.addIfAbsent(callback)
+    }
+    fun unregisterExtraCallback(callback: OnExtraCallback?) {
+        callback ?: return
+        mOnExtraCallbacks.remove(callback)
+    }
+    fun clearExtraCallback() { mOnExtraCallbacks.clear() }
+
+    fun registerIVOTCListener(listener: IVRegisterIOTCListener?) {
+        mIVOTCListener = listener
     }
 
-    fun clearSessionChannelCallback() {
-        mOnSessionChannelCallbacks.clear()
+    fun registerAVChannelRecordStatus(listener: IAVChannelRecordStatus?) {
+        listener ?: return
+        mIAVChannelRecordStatus.addIfAbsent(listener)
+    }
+    fun unRegisterAVChannelRecordStatus(listener: IAVChannelRecordStatus?) {
+        listener ?: return
+        mIAVChannelRecordStatus.remove(listener)
     }
 
-    fun getSessionMode(): Int {
-        return mSessionMode
+    fun registerIVSendFileCallback(callback: IVSendFileCallback?) {
+        callback ?: return
+        mSendFileStatusCallbacks.addIfAbsent(callback)
+    }
+    fun unRegisterIVSendFileCallback(callback: IVSendFileCallback?) {
+        callback ?: return
+        mSendFileStatusCallbacks.remove(callback)
     }
 
-    //是否是新的API的设备
+    fun registerIVDownloadFileCallback(callback: IVDownloadFileCallback?) {
+        callback ?: return
+        mDownloadFileStatusCallbacks.addIfAbsent(callback)
+    }
+    fun unRegisterIVDownloadFileCallback(callback: IVDownloadFileCallback?) {
+        callback ?: return
+        mDownloadFileStatusCallbacks.remove(callback)
+    }
+
+    fun getSessionMode(): Int = mSessionMode
+
     fun isNewApiDevice() = newDevice || uid.endsWith("111B")
 
     fun getDeviceUid(): String {
@@ -346,225 +338,27 @@ open class Camera(
         } else uid
     }
 
-    /*----------------------------------IO命令------------------------------------------*/
-    fun registerIOCallback(callback: OnIOCallback?) {
-        callback ?: return
-        val iterator = mOnIOCallbacks.iterator()
-        while (iterator.hasNext()) {
-            val next = iterator.next()
-            if (next == callback) {
-                return
-            }
-        }
-        mOnIOCallbacks.add(callback)
-    }
-
-    fun unregisterIOCallback(callback: OnIOCallback?) {
-        callback ?: return
-        val iterator = mOnIOCallbacks.iterator()
-        while (iterator.hasNext()) {
-            val next = iterator.next()
-            if (next == callback) {
-                iterator.remove()
-                return
-            }
-        }
-    }
-
-    fun clearIOCallback() {
-        mOnIOCallbacks.clear()
-    }
-
-    /*----------------------------------帧命令------------------------------------------*/
-    fun registerFrameCallback(callback: OnFrameCallback?) {
-        callback ?: return
-        val iterator = mOnFrameCallbacks.iterator()
-        while (iterator.hasNext()) {
-            val next = iterator.next()
-            if (next == callback) {
-                return
-            }
-        }
-        mOnFrameCallbacks.add(callback)
-    }
-
-    fun unregisterFrameCallback(callback: OnFrameCallback?) {
-        callback ?: return
-        val iterator = mOnFrameCallbacks.iterator()
-        while (iterator.hasNext()) {
-            val next = iterator.next()
-            if (next == callback) {
-                iterator.remove()
-                return
-            }
-        }
-    }
-
-    fun clearFrameCallback() {
-        mOnFrameCallbacks.clear()
-    }
-
-    /*----------------------------------其他命令------------------------------------------*/
-    fun registerExtraCallback(callback: OnExtraCallback?) {
-        callback ?: return
-        val iterator = mOnExtraCallbacks.iterator()
-        while (iterator.hasNext()) {
-            val next = iterator.next()
-            if (next == callback) {
-                return
-            }
-        }
-        mOnExtraCallbacks.add(callback)
-    }
-
-    fun unregisterExtraCallback(callback: OnExtraCallback?) {
-        callback ?: return
-        val iterator = mOnExtraCallbacks.iterator()
-        while (iterator.hasNext()) {
-            val next = iterator.next()
-            if (next == callback) {
-                iterator.remove()
-                return
-            }
-        }
-    }
-
-    fun clearExtraCallback() {
-        mOnExtraCallbacks.clear()
-    }
-
-
-    fun registerIVOTCListener(listener: IVRegisterIOTCListener?) {
-        mIVOTCListener = listener
-    }
-
-    fun registerAVChannelRecordStatus(listener: IAVChannelRecordStatus?) {
-        listener ?: return
-        val iterator = mIAVChannelRecordStatus.iterator()
-        while (iterator.hasNext()) {
-            val next = iterator.next()
-            if (next == listener) {
-                return
-            }
-        }
-        mIAVChannelRecordStatus.add(listener)
-    }
-
-    fun unRegisterAVChannelRecordStatus(listener: IAVChannelRecordStatus?) {
-        listener ?: return
-        val iterator = mIAVChannelRecordStatus.iterator()
-        while (iterator.hasNext()) {
-            val next = iterator.next()
-            if (next == listener) {
-                iterator.remove()
-                return
-            }
-        }
-    }
-
-    fun registerIVSendFileCallback(callback: IVSendFileCallback?) {
-        callback ?: return
-        val iterator = mSendFileStatusCallbacks.iterator()
-        while (iterator.hasNext()) {
-            val next = iterator.next()
-            if (next == callback) {
-                return
-            }
-        }
-        mSendFileStatusCallbacks.add(callback)
-    }
-
-    fun unRegisterIVSendFileCallback(callback: IVSendFileCallback?) {
-        val iterator = mSendFileStatusCallbacks.iterator()
-        while (iterator.hasNext()) {
-            val next = iterator.next()
-            if (next == callback) {
-                iterator.remove()
-                return
-            }
-        }
-    }
-
-    fun registerIVDownloadFileCallback(callback: IVDownloadFileCallback?) {
-        callback ?: return
-        val iterator = mDownloadFileStatusCallbacks.iterator()
-        while (iterator.hasNext()) {
-            val next = iterator.next()
-            if (next == callback) {
-                return
-            }
-        }
-        mDownloadFileStatusCallbacks.add(callback)
-    }
-
-    fun unRegisterIVDownloadFileCallback(callback: IVDownloadFileCallback?) {
-        val iterator = mDownloadFileStatusCallbacks.iterator()
-        while (iterator.hasNext()) {
-            val next = iterator.next()
-            if (next == callback) {
-                iterator.remove()
-                return
-            }
-        }
-    }
-
-    fun isSessionConnected(): Boolean {
-//        Liotc.d(TAG,"restartPlayback isSessionConnected mSID=$mSID")
-        return mSID >= 0
-    }
+    fun isSessionConnected(): Boolean = mSID >= 0
 
     fun isChannelConnected(avChannel: Int): Boolean {
-        val iterator = mAVChannels.iterator()
-        while (iterator.hasNext()) {
-            val next = iterator.next()
-            if (next.mChannel == avChannel) {
-                return (mSID >= 0) && next.mAvIndex >= 0
-            }
-        }
-        return false
+        val ch = mAVChannels.firstOrNull { it.mChannel == avChannel } ?: return false
+        return mSID >= 0 && ch.mAvIndex >= 0
     }
 
-    /**
-     * 发送正常数据
-     */
+    /*------------------------------- 发送 IO -------------------------------*/
+
     fun sendIOCtrl(avChannel: Int, type: Int, data: ByteArray?) {
         data ?: return
-        val iterator = mAVChannels.iterator()
-        while (iterator.hasNext()) {
-            val next = iterator.next()
-            if (next.mChannel == avChannel) {
-                next.IOCtrlQueue?.Enqueue(type, data)
-                break
-            }
-        }
+        mAVChannels.firstOrNull { it.mChannel == avChannel }
+            ?.IOCtrlQueue?.Enqueue(type, data)
     }
 
-    /**
-     * 发送控制命令、如云台转到等
-     * 这种命令发送频率快
-     */
     fun sendFastIOCtrl(avChannel: Int, type: Int, data: ByteArray?) {
         data ?: return
-        val iterator = mAVChannels.iterator()
-        while (iterator.hasNext()) {
-            val next = iterator.next()
-            if (next.mChannel == avChannel) {
-                if ((next.IOCtrlFastQueue?.getQueueSize() ?: 0) < AVIOCTRL_FAST_MAX_SEND_SIZE) {
-                    next.IOCtrlFastQueue?.Enqueue(type, data)
-                }
-                return
-            }
-        }
+        mAVChannels.firstOrNull { it.mChannel == avChannel }
+            ?.IOCtrlFastQueue?.Enqueue(type, data)
     }
 
-
-    /**
-     * 发送JSON数据包
-     * @param avChannel
-     * @param requestJson 发送的json数据
-     * @param responseJson 设备返回的json数据
-     * @param timeOut 超时时间，单位秒。默认5秒
-     * */
     fun sendJsonCtrl(
         avChannel: Int,
         requestJson: String,
@@ -572,109 +366,50 @@ open class Camera(
         timeOut: Int = 5
     ) {
         if (requestJson.isEmpty()) return
-
-        val iterator = mAVChannels.iterator()
-        while (iterator.hasNext()) {
-            val next = iterator.next()
-            if (next.mChannel == avChannel) {
-                if ((next.IOCtrlJsonQueue?.getQueueSize() ?: 0) < AVIOCTRL_FAST_MAX_SEND_SIZE) {
-                    next.IOCtrlJsonQueue?.Enqueue(requestJson, responseJson, timeOut)
-                }
-                return
-            }
-        }
+        mAVChannels.firstOrNull { it.mChannel == avChannel }
+            ?.IOCtrlJsonQueue?.Enqueue(requestJson, responseJson, timeOut)
     }
 
-    /**
-     * 发送JSON数据包
-     * @param avChannel
-     * @param requestJson 发送的json数据
-     * @param responseJson 设备返回的json数据
-     * @param timeOut 超时时间，单位秒。默认5秒
-     * */
     suspend fun sendJsonCtrlWithResponse(
         avChannel: Int,
         requestJson: String,
         responseJson: Array<String>,
         timeOut: Int = 5
-    ): Int {
-        if (requestJson.isEmpty()) return -1
-        val iterator = mAVChannels.iterator()
-        while (iterator.hasNext()) {
-            val next = iterator.next()
-            if (next.mChannel == avChannel) {
-                val mAvIndex = next.mAvIndex
-                if (mAvIndex >= 0) {
-                    return AVAPIs.avSendJSONCtrlRequest(
-                        mAvIndex,
-                        requestJson,
-                        responseJson,
-                        timeOut
-                    )
-                }
-                return mAvIndex
-            }
-        }
-        return -1
+    ): Int = withContext(Dispatchers.IO) {
+        if (requestJson.isEmpty()) return@withContext -1
+        val ch = mAVChannels.firstOrNull { it.mChannel == avChannel } ?: return@withContext -1
+        val mAvIndex = ch.mAvIndex
+        if (mAvIndex < 0) return@withContext mAvIndex
+        AVAPIs.avSendJSONCtrlRequest(mAvIndex, requestJson, responseJson, timeOut)
     }
 
-    //发送控制命令、如云台转到等
     fun clearFastIoQueue(avChannel: Int) {
-        val iterator = mAVChannels.iterator()
-        while (iterator.hasNext()) {
-            val next = iterator.next()
-            if (next.mChannel == avChannel) {
-                next.IOCtrlFastQueue?.removeAll()
-                break
-            }
-        }
+        mAVChannels.firstOrNull { it.mChannel == avChannel }?.IOCtrlFastQueue?.removeAll()
     }
 
-
-    //清楚Json 命令
     fun clearJsonIoQueue(avChannel: Int) {
-        val iterator = mAVChannels.iterator()
-        while (iterator.hasNext()) {
-            val next = iterator.next()
-            if (next.mChannel == avChannel) {
-                next.IOCtrlJsonQueue?.removeAll()
-                break
-            }
-        }
+        mAVChannels.firstOrNull { it.mChannel == avChannel }?.IOCtrlJsonQueue?.removeAll()
     }
 
-    /**
-     * 连接
-     */
+    /*------------------------------- 连接管理 -------------------------------*/
+
     private fun _connect(delayTime: Long = 2000L) {
         startConnectJob(delayTime)
     }
 
     fun disconnect() {
-        Liotc.d(
-            "disconnect",
-            "startConnectJob disconnect size[${mAVChannels.size}] stop--------- $this"
-        )
+        Liotc.d("disconnect", "disconnect size[${mAVChannels.size}] uid[$uid]")
         handler.removeMessages(OPT_RECONNECT)
-        stopShow(0)
-        val iterator = mAVChannels.iterator()
-        Liotc.d(
-            "disconnect",
-            "startConnectJob disconnect size[${mAVChannels.size}] stop--------- 1111"
-        )
-        while (iterator.hasNext()) {
-            val next = iterator.next()
-            d(
-                "RecvAudioJob",
-                "startConnectJob unInitAudioTrack releaseAudio stop disconnect  stop---------"
-            )
-            next.stop()
-            if (next.mAvIndex >= 0) {
-                AVAPIs.avClientStop(next.mAvIndex)
+
+        stopConnectJob()
+
+        mAVChannels.toList().forEach { ch ->
+            ch.stop()
+            if (ch.mAvIndex >= 0) {
+                AVAPIs.avClientStop(ch.mAvIndex)
             }
         }
         mAVChannels.clear()
-        stopConnectJob()
 
         mSendFileUri = null
         mSendFile = null
@@ -682,17 +417,17 @@ open class Camera(
         mSendFileContext = null
 
         mSupportStreamList.clear()
+
         if (nGSID >= 0) {
-            Liotc.d("disconnect", "startConnectJob disconnect IOTC_Connect_Stop_BySID")
+            Liotc.d("disconnect", "IOTC_Connect_Stop_BySID")
             IOTCAPIs.IOTC_Connect_Stop_BySID(nGSID)
         }
         nGSID = -1
         if (mSID >= 0) {
-            Liotc.d("disconnect", "startConnectJob disconnect IOTC_Session_Close")
+            Liotc.d("disconnect", "IOTC_Session_Close")
             IOTCAPIs.IOTC_Session_Close(mSID)
         }
         mSID = -1
-
     }
 
     fun connect(
@@ -703,8 +438,6 @@ open class Camera(
     ) {
         _connect(delayTime)
         start(channel, account, psw, delayTime)
-//        getSupportStream(channel)
-//        getAudioCodec(channel)
         if (mTTimeZone == null) {
             getTimeZone(channel, must = true)
         }
@@ -719,532 +452,273 @@ open class Camera(
         delayTime: Long = 2000L,
         setTime: Boolean = true
     ) {
-        Liotc.d(
-            "startConnectJob",
-            "StartJob startConnectJob reconnect stop---- $this channel=$channel"
-        )
+        Liotc.d("startConnectJob", "reconnect uid[$uid] channel=$channel")
         disconnect()
-//        handler.removeMessages(OPT_RECONNECT)
-//        val obtainMessage = handler.obtainMessage()
-//        obtainMessage.what = OPT_RECONNECT
-//        obtainMessage.obj = delayTime
-//        handler.sendMessageDelayed(obtainMessage,2000)
         connect(channel, account, delayTime, setTime)
     }
 
-
-    /**广播设备在线状态*/
-    private fun broadCameraSessionStatus(status: Int) {
-
-        d(
-            "startConnectJob",
-            "2222===ThreadConnectDev connect ok msid broadCameraSessionStatus size=${mOnSessionChannelCallbacks.size}"
-        )
-
-        mOnSessionChannelCallbacks.toList().forEach {
-            it.receiveSessionInfo(this, status)
-        }
-//        val iterator = mOnSessionChannelCallbacks.iterator()
-//        while (iterator.hasNext()) {
-//            iterator.next().receiveSessionInfo(this, status)
-//        }
+    fun release() {
+        disconnect()
+        clearSessionChannelCallback()
+        clearIOCallback()
+        clearFrameCallback()
+        clearExtraCallback()
+        mIAVChannelRecordStatus.clear()
+        mSendFileStatusCallbacks.clear()
+        mDownloadFileStatusCallbacks.clear()
+        mIVOTCListener = null
+        onAudioListener = null
+        mTTimeZone = null
+        mSupportStreamList.clear()
+        mDownloadFileContext = null
+        mDownloadSrcFile = null
+        mDownloadDstUri = null
+        mDownloadDstFile = null
+        mAvDownloadFileChannel = null
+        handler.removeCallbacksAndMessages(null)
     }
 
-    /**广播设备在线状态  channel*/
-    private fun broadCameraChannelInfo(channel: Int, status: Int) {
-        mOnSessionChannelCallbacks.toList().forEach {
-            it.receiveChannelInfo(this, channel, status)
-        }
-
-//        val iterator = mOnSessionChannelCallbacks.iterator()
-//        while (iterator.hasNext()) {
-//            iterator.next().receiveChannelInfo(this, channel, status)
-//        }
-    }
-
-    /**广播设备接收到的数据*/
-    private fun broadCameraReceiverIOCtrlData(channel: Int, type: Int, data: ByteArray?) {
-        d("Monitor", "onAVChannelRecv broadCameraReceiverIOCtrlData -------")
-        when (type) {
-            AVIOCTRLDEFs.IOTYPE_USER_IPCAM_PETS_AUDIO_FILE_SEND_RESP -> {
-                //发送文件命令
-                if (mAvSendFileChannel == channel) {
-                    startSendFile()
-                }
-            }
-
-            AVIOCTRLDEFs.IOTYPE_USER_IPCAM_GETSUPPORTSTREAM_RESP -> {
-                mSupportStreamList.clear()
-                if (data == null || data.size < 4 || channel != DEFAULT_AV_CHANNEL) return
-                if (channel == DEFAULT_AV_CHANNEL && isMultiStreamSupport(channel)) {
-                    var num = data.littleInt(0)
-                    val offset = 4
-                    val eachSize = 8
-                    Liotc.d("parseSupportStream", "num[$num] 1")
-                    if ((data.size - offset) / eachSize != num) {
-                        num = (data.size - offset) / eachSize
-                    }
-                    Liotc.d("parseSupportStream", "num[$num] 2")
-                    (0 until num).forEach { index ->
-                        var start = index * eachSize + offset
-                        val tSupportStream = TSupportStream(
-                            data.littleShort(start).toInt(),
-                            data.littleShort(start + 2).toInt()
-                        )
-                        Liotc.d(
-                            "parseSupportStream",
-                            "supportStream[$tSupportStream],account[$viewAccount],psw[$psw],[$uid]"
-                        )
-                        mSupportStreamList.add(tSupportStream)
-                        start(tSupportStream.channel, viewAccount, psw)
-                    }
-                }
-
-            }
-
-            AVIOCTRLDEFs.IOTYPE_USER_IPCAM_DOWNLOAD_FILE_RESP -> {
-                //下载文件
-                Liotc.d(
-                    "downFile",
-                    "mAvDownloadFileChannel=$mAvDownloadFileChannel,channel=$channel"
-                )
-                if (mAvDownloadFileChannel == channel) {
-                    startDownloadFile()
-                }
-            }
-
-            AVIOCTRLDEFs.IOTYPE_USER_IPCAM_GET_TIMEZONE_RESP -> {
-                //获取时区
-                data.parseTimeZone()?.let { tTimeZone ->
-                    mTTimeZone = tTimeZone
-                }
-            }
-
-            AVIOCTRLDEFs.IOTYPE_USER_IPCAM_SET_TIMEZONE_RESP -> {
-                //设置设备时区
-                data.parseTimeZone()?.let { tTimeZone ->
-                    mTTimeZone = tTimeZone
-                }
-            }
-        }
-
-//        mOnIOCallbacks.toList().forEach {next->
-//            d(
-//                "Monitor",
-//                "onAVChannelRecv broadCameraReceiverIOCtrlData -------${next::class.java.name}"
-//            )
-//            next.receiveIOCtrlData(this, channel, type, data)
-//        }
-        val iterator = mOnIOCallbacks.iterator()
-        while (iterator.hasNext()) {
-            val next = iterator.next()
-            d(
-                "Monitor",
-                "onAVChannelRecv broadCameraReceiverIOCtrlData -------${next::class.java.name}"
-            )
-            next.receiveIOCtrlData(this, channel, type, data)
-        }
-    }
-
-    fun broadTimeZoneData() {
-
-    }
-
-    private fun broadCameraReceiveExtraInfo(
-        channel: Int,
-        type: Int,
-        recvFrame: Int,
-        dispFrame: Int
-    ) {
-//        mOnExtraCallbacks.toList().forEach {
-//            it.receiveExtraInfo(this, channel, type, recvFrame, dispFrame)
-//        }
-        val iterator = mOnExtraCallbacks.iterator()
-        while (iterator.hasNext()) {
-            iterator.next().receiveExtraInfo(this, channel, type, recvFrame, dispFrame)
-        }
-    }
-
-    private fun broadCameraReceiverFrameData(channel: Int, bitmap: Bitmap?) {
-//        mOnFrameCallbacks.toList().forEach {
-//            it.receiveFrameData(this, channel, bitmap)
-//        }
-        val iterator = mOnFrameCallbacks.iterator()
-        while (iterator.hasNext()) {
-            iterator.next().receiveFrameData(this, channel, bitmap)
-        }
-    }
-
-    private fun broadCameraReceiverFrameData(channel: Int, bitmap: Bitmap?, time: Long) {
-
-        val iterator = mOnFrameCallbacks.iterator()
-        while (iterator.hasNext()) {
-            iterator.next().receiveFrameData(this, channel, bitmap, time)
-        }
-    }
-
-    private fun broadCameraReceiverFrameDataTime(time: Long) {
-        val iterator = mOnFrameCallbacks.iterator()
-        while (iterator.hasNext()) {
-            iterator.next().receiveFrameDataTime(time)
-        }
-    }
-
-    private fun broadCameraReceiverFrameInfo(
-        channel: Int,
-        bitRate: Int,
-        franRate: Int,
-        onlineNumber: Int,
-        frameCount: Int,
-        incompleteFrameCount: Int
-    ) {
-        val iterator = mOnFrameCallbacks.iterator()
-        while (iterator.hasNext()) {
-            iterator.next().receiveFrameInfo(
-                this,
-                channel,
-                bitRate.toLong(),
-                franRate,
-                onlineNumber,
-                frameCount,
-                incompleteFrameCount
-            )
-        }
-    }
-
+    /*------------------------------- 连接状态机 -------------------------------*/
 
     private var connectJob: Job? = null
-    private var connecting = false
+    private val connectScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
-
-    //开启连接
     private fun startConnectJob(delayTime: Long = 500L) {
-        connecting = true
-        var first = true
         if (connectJob?.isActive == true) {
             d("startConnectJob", "connectJob isActive")
             return
         }
-        val random = Random.nextInt(250)
+        connecting = true
         connectJob?.cancel()
         connectJob = null
-        connectJob = GlobalScope.launch(Dispatchers.Main) {
 
-
+        connectJob = connectScope.launch {
             flow {
                 delay(delayTime)
                 ensureActive()
-                val stSInfoEx = St_SInfoEx()
-                var ret = -1
-                var isReconnect = false
-                while (connecting && isActive) {
-                    ensureActive()
-                    ret = -1
-                    var destory = false
-                    if (first) {
-                        while (mSID < 0 && isActive) {
-                            ensureActive()
-                            if (isActive && !isReconnect) {
-                                emit(CONNECTION_STATE_CONNECTING)
-                            }
-                            mSID = IOTC_CONNECT_ING
-                            setAvChannelSid(mSID)
-
-                            nGSID = IOTCAPIs.IOTC_Get_SessionID()
-                            ensureActive()
-                            d(
-                                "startConnectJob",
-                                "===ThreadConnectDev retonline ing gsid[$nGSID],devid[$uid] random=[$random]"
-                            )
-                            if (nGSID >= 0) {
-                                //旧设备连接方式
-                                if (isNewApiDevice()) {
-                                    d(
-                                        "startConnectJob",
-                                        "authkey connect"
-                                    )
-                                    //新设备需要使用AUTHKEY才可以连接
-                                    val input = St_IOTCConnectInput()
-                                    input.authenticationType = 0
-                                    input.authKey = "00000000"
-                                    //单位秒  TUTK推荐 15-20都可以
-                                    input.timeout = 20
-                                    mSID =
-                                        IOTCAPIs.IOTC_Connect_ByUIDEx(getDeviceUid(), nGSID, input)
-                                } else {
-                                    d(
-                                        "startConnectJob",
-                                        "old connect"
-                                    )
-                                    mSID =
-                                        IOTCAPIs.IOTC_Connect_ByUID_Parallel(getDeviceUid(), nGSID)
-                                }
-
-
-
-                                setAvChannelSid(mSID)
-                                d(
-                                    "startConnectJob",
-                                    "===ThreadConnectDev retonline id sid[$mSID],devid[$uid] random=[$random]"
-                                )
-                            }
-                            ensureActive()
-                            when {
-                                mSID >= 0 -> {
-                                    if (isActive) {
-                                        d(
-                                            "startConnectJob",
-                                            "2222===ThreadConnectDev connect ok msid[$mSID],devid[$uid],[${isActive}]"
-                                        )
-                                        emit(CONNECTION_STATE_CONNECTED)
-                                    }
-                                    d(
-                                        "startConnectJob",
-                                        "===ThreadConnectDev connect ok msid[$mSID],devid[$uid],[${isActive}]"
-                                    )
-                                }
-
-                                mSID == IOTCAPIs.IOTC_ER_CONNECT_IS_CALLING -> {
-
-                                    delay(1000L)
-                                }
-
-                                (mSID == IOTCAPIs.IOTC_ER_UNKNOWN_DEVICE)
-                                        || (mSID == IOTCAPIs.IOTC_ER_UNLICENSE)
-                                        || (mSID == IOTCAPIs.IOTC_ER_CAN_NOT_FIND_DEVICE) -> {
-                                    if (isActive) {
-                                        emit(CONNECTION_STATE_UNKNOWN_DEVICE)
-                                    }
-                                    break
-                                }
-
-                                mSID == IOTCAPIs.IOTC_ER_TIMEOUT -> {
-                                    break
-                                }
-
-                                mSID == IOTCAPIs.IOTC_ER_DEVICE_NOT_SECURE_MODE || mSID == IOTCAPIs.IOTC_ER_DEVICE_SECURE_MODE -> {
-                                    if (isActive) {
-                                        emit(CONNECTION_STATE_UNSUPPORTED)
-                                    }
-                                    break
-                                }
-//                                mSID == IOTCAPIs.IOTC_ER_SESSION_IN_USE -> {
-//                                    if (isActive) {
-//                                        emit(CONNECTION_STATE_RECONENCT)
-//                                    }
-//                                    connecting = false
-//                                    destory = true
-//                                    break
-//                                }
-                                else -> {
-                                    if (isActive) {
-                                        emit(CONNECTION_STATE_CONNECT_FAILED)
-                                    }
-                                    break
-                                }
-                            }
-                        }
-                    }
-                    if (destory) {
-                        break
-                    }
-                    first = false
-
-                    if (mSID >= 0 && mSID != IOTC_CONNECT_ING) {
-                        d(
-                            "startConnectJob",
-                            "start check dev status 111  sid=$mSID random=[$random]"
-                        )
-                        delay(30000L)
-                        ensureActive()
-                        d(
-                            "startConnectJob",
-                            "start check dev status 2222  sid=$mSID  random=[$random]"
-                        )
-                        if (!connecting || !isActive) {
-                            d(
-                                "startConnectJob",
-                                "start check dev status stop 111  random=[$random]"
-                            )
-                            break
-                        }
-                        if (mSID >= 0 && mSID != IOTC_CONNECT_ING) {
-                            d("startConnectJob", "start check dev status sid=$mSID")
-                            ret = IOTCAPIs.IOTC_Session_Check_Ex(mSID, stSInfoEx)
-                            ensureActive()
-                            d(
-                                "startConnectJob",
-                                "ThreadCheckDevStatus status[$ret],[$uid]  random=[$random],msid=[$mSID]"
-                            )
-
-                            if (ret >= 0) {
-                                if (mSessionMode != stSInfoEx.Mode.toInt()) {
-                                    mSessionMode = stSInfoEx.Mode.toInt()
-                                } else {
-//                                        if (connecttimes++ > ConnectDev_50Times) {
-//                                            break
-//                                        } else {
-//                                    delay(3000)
-//                                        }
-                                }
-                            } else if (ret == IOTCAPIs.IOTC_ER_REMOTE_TIMEOUT_DISCONNECT
-                                || ret == IOTCAPIs.IOTC_ER_TIMEOUT
-                            ) {
-
-                                mSID = -1
-                                setAvChannelSid(mSID)
-                                if (isActive) {
-                                    emit(CONNECTION_STATE_TIMEOUT)
-                                }
-                            } else {
-
-                                mSID = -1
-                                setAvChannelSid(mSID)
-                                if (isActive) {
-                                    emit(CONNECTION_STATE_CONNECT_FAILED)
-                                }
-                            }
-                        }
-                    }
-
-                    if (ret < 0 && mReconnectTime >= 1000 && connecting && isActive) {
-                        Liotc.d(
-                            "startConnectJob",
-                            "reconnect [$mReconnectTime],[$ret] random=[$random]"
-                        )
-                        delay(mReconnectTime)
-                        if (connecting && isActive) {
-                            emit(IOTC_CONNECT_ING)
-                        }
-                        break
-                    }
-                }
-
-                //关闭
-//                if (nGSID >= 0) {
-//                    IOTCAPIs.IOTC_Connect_Stop_BySID(nGSID)
-//                }
-                d("startConnectJob", "stopThread startConnectJob uid[$uid] random=[$random]")
-                if (isActive) {
-                    emit(-1)
-                }
+                runConnectLoop { emit(it) }
             }.flowOn(Dispatchers.IO)
-                .collect {
-                    when (it) {
-                        IOTC_CONNECT_ING -> {
-                            Liotc.d("startConnectJob", "startConnectJob reconnect 111 stop----")
+                .catch { e ->
+                    if (e is CancellationException) throw e
+                    e("startConnectJob", "flow error=${e.message}")
+                }
+                .collect { event ->
+                    when (event) {
+                        is ConnectEvent.Status -> broadCameraSessionStatus(event.code)
+                        ConnectEvent.Disconnected -> {
+                            d("startConnectJob", "disconnected uid[$uid]")
+                            connecting = false
+                        }
+                        ConnectEvent.Reconnect -> {
+                            // 外部 reconnect（兼容旧路径）
                             reconnect(DEFAULT_AV_CHANNEL)
                         }
-
-                        -1 -> {
-                            d("startConnectJob", "disconnect")
-                        }
-
-                        else -> {
-                            broadCameraSessionStatus(it)
-                        }
                     }
-                    d("startConnectJob", "emir [$it]")
+                }
+        }
+    }
+
+    private sealed class ConnectEvent {
+        data class Status(val code: Int) : ConnectEvent()
+        object Disconnected : ConnectEvent()
+        object Reconnect : ConnectEvent()
+    }
+
+    /**
+     * 连接循环。
+     *
+     * 规则：
+     * - 首次连接失败：
+     *   - mReconnectTime >= 1000：直接重连，最多 MAX_RECONNECT_TIMES 次；
+     *     3 次都失败才 emit(CONNECT_FAILED)。
+     *   - mReconnectTime < 1000：直接 emit(CONNECT_FAILED) 后退出。
+     * - 连接成功：reconnectCount = 0，进入阶段 2（每 30s 检查）。
+     * - 阶段 2 断线：按同样规则重连。
+     * - IOTC_ER_CONNECT_IS_CALLING 不计入重连次数。
+     */
+    private suspend fun runConnectLoop(emit: suspend (ConnectEvent) -> Unit) {
+        var reconnectCount = 0
+
+        while (connecting && currentCoroutineContext().isActive) {
+            // ================= 阶段 1：连接 =================
+            if (mSID < 0 || mSID == IOTC_CONNECT_ING) {
+                emit(ConnectEvent.Status(CONNECTION_STATE_CONNECTING))
+
+                mSID = IOTC_CONNECT_ING
+                setAvChannelSid(IOTC_CONNECT_ING)
+                nGSID = IOTCAPIs.IOTC_Get_SessionID()
+                Liotc.d("runConnectLoop","uid=${uid} IOTC_Connect_ByUIDEx 0000 nGSID=${nGSID}  camera=${this}")
+                if (nGSID >= 0) {
+                    mSID = if (isNewApiDevice()) {
+                        val input = St_IOTCConnectInput().apply {
+                            authenticationType = 0
+                            authKey = "00000000"
+                            timeout = 20
+                        }
+                        IOTCAPIs.IOTC_Connect_ByUIDEx(getDeviceUid(), nGSID, input)
+                    } else {
+                        IOTCAPIs.IOTC_Connect_ByUID_Parallel(getDeviceUid(), nGSID)
+                    }
+                    setAvChannelSid(mSID)
+                }
+                Liotc.d("runConnectLoop","uid=${uid} IOTC_Connect_ByUIDEx mSID=${mSID}   camera=${this}")
+                when {
+                    mSID >= 0 -> {
+                        // 连接成功：重置重连次数
+                        reconnectCount = 0
+                        emit(ConnectEvent.Status(CONNECTION_STATE_CONNECTED))
+                        // 继续走阶段 2
+                    }
+                    mSID == IOTCAPIs.IOTC_ER_CONNECT_IS_CALLING -> {
+                        // 连接中，正常重试（不计入重连次数）
+                        delay(1000L)
+                        continue
+                    }
+                    else -> {
+                        // 连接失败
+                        val failCode = when (mSID) {
+                            IOTCAPIs.IOTC_ER_UNKNOWN_DEVICE,
+                            IOTCAPIs.IOTC_ER_UNLICENSE,
+                            IOTCAPIs.IOTC_ER_CAN_NOT_FIND_DEVICE -> CONNECTION_STATE_UNKNOWN_DEVICE
+                            IOTCAPIs.IOTC_ER_TIMEOUT -> CONNECTION_STATE_TIMEOUT
+                            IOTCAPIs.IOTC_ER_DEVICE_NOT_SECURE_MODE,
+                            IOTCAPIs.IOTC_ER_DEVICE_SECURE_MODE -> CONNECTION_STATE_UNSUPPORTED
+                            else -> CONNECTION_STATE_CONNECT_FAILED
+                        }
+
+                        if (mReconnectTime >= 1000 && reconnectCount < MAX_RECONNECT_TIMES) {
+                            reconnectCount++
+                            d(
+                                "startConnectJob",
+                                "connect failed code=$failCode, retry=$reconnectCount/$MAX_RECONNECT_TIMES after ${mReconnectTime}ms"
+                            )
+                            delay(mReconnectTime)
+                            continue
+                        }
+
+                        // 3 次重连都失败，或 mReconnectTime < 1000 → 回调后退出
+                        d(
+                            "startConnectJob",
+                            "connect failed code=$failCode, reconnectCount=$reconnectCount, give up"
+                        )
+                        emit(ConnectEvent.Status(failCode))
+                        connecting = false
+                        return
+                    }
+                }
+            }
+
+            // ================= 阶段 2：保持 + 检查 =================
+            if (mSID >= 0 && mSID != IOTC_CONNECT_ING) {
+                delay(SESSION_CHECK_INTERVAL_MS)
+                if (!connecting || !currentCoroutineContext().isActive) break
+                if (mSID < 0 || mSID == IOTC_CONNECT_ING) continue
+
+                val stSInfoEx = St_SInfoEx()
+                val ret = IOTCAPIs.IOTC_Session_Check_Ex(mSID, stSInfoEx)
+                Liotc.d("runConnectLoop","uid=${uid} IOTC_Session_Check_Ex mSID=${mSID} ret=${ret}   camera=${this}")
+                if (ret >= 0) {
+                    mSessionMode = stSInfoEx.Mode.toInt()
+                    continue
                 }
 
-            d("startConnectJob", "===ThreadConnectDev exit===")
+                // 断线
+                mSID = -1
+                setAvChannelSid(-1)
+                val failCode = if (ret == IOTCAPIs.IOTC_ER_REMOTE_TIMEOUT_DISCONNECT ||
+                    ret == IOTCAPIs.IOTC_ER_TIMEOUT
+                ) CONNECTION_STATE_TIMEOUT else CONNECTION_STATE_CONNECT_FAILED
+
+                if (mReconnectTime >= 1000 && reconnectCount < MAX_RECONNECT_TIMES) {
+                    reconnectCount++
+                    d(
+                        "startConnectJob",
+                        "session lost ret=$ret, retry=$reconnectCount/$MAX_RECONNECT_TIMES after ${mReconnectTime}ms"
+                    )
+                    delay(mReconnectTime)
+                    continue
+                }
+
+                // 3 次重连都失败，或 mReconnectTime < 1000 → 回调后退出
+                d(
+                    "startConnectJob",
+                    "session lost ret=$ret, reconnectCount=$reconnectCount, give up"
+                )
+                emit(ConnectEvent.Status(failCode))
+                connecting = false
+                return
+            }
+
+            // mSID 异常且未连接：退出
+            break
+        }
+
+        if (currentCoroutineContext().isActive) {
+            emit(ConnectEvent.Disconnected)
         }
     }
 
     private fun stopConnectJob() {
         connecting = false
-        val s = System.currentTimeMillis()
         if (nGSID >= 0) {
             IOTCAPIs.IOTC_Connect_Stop_BySID(nGSID)
         }
-
-        d("startConnectJob", "stopConnectJob nGSID=$nGSID time[${System.currentTimeMillis() - s}]")
         connectJob?.cancel()
         connectJob = null
     }
 
     private fun setAvChannelSid(sid: Int) {
-
-        val iterator = mAVChannels.iterator()
-        while (iterator.hasNext()) {
-            val next = iterator.next()
-            next.setSid(sid)
-        }
+        mAVChannels.forEach { it.setSid(sid) }
     }
 
     /**
-     *开启 接收IO/发送IO的线程
-     *
-     **/
-    fun start(avChannel: Int, viewAccount: String, viewPasswd: String, delayTime: Long = 500) {
-
-        var channel: AVChannel? = null
-        val iterator = mAVChannels.iterator()
-        while (iterator.hasNext()) {
-            val next = iterator.next()
-            if (next.mChannel == avChannel) {
-                channel = next
-                break
-            }
+     * 重连成功后，重启 mAVChannels 的 Job，让它们感知新的 mSID / mAvIndex。
+     * StartJob 已退出（连上就退出），需要重新 start。
+     */
+    private fun restartAvChannelJobs() {
+        mAVChannels.forEach { ch ->
+            ch.start()
+//            ch.startJob.start()
+//            ch.recvIOJob.start()
+//            ch.sendIOJob.start()
         }
+    }
 
+    /*------------------------------- AVChannel 管理 -------------------------------*/
+
+    fun start(avChannel: Int, viewAccount: String, viewPasswd: String, delayTime: Long = 500) {
+        var channel = mAVChannels.firstOrNull { it.mChannel == avChannel }
         if (channel == null) {
-            d(TAG, "StartJob mAVChannels add  channel avChannel=$avChannel")
+            d(TAG, "mAVChannels add channel=$avChannel")
             channel = AVChannel(avChannel, viewAccount, viewPasswd, getDeviceUid(), this, this)
             channel.setSid(mSID)
             mAVChannels.add(channel)
-            d(TAG, "mAVChannels add  stop---------")
         }
-        d(TAG, "mAVChannels size=${mAVChannels.size} stop---------")
         channel.start(delayTime)
     }
 
     internal fun getSid() = mSID
 
     fun stop(avChannel: Int) {
-        d("RecvAudioJob", "startConnectJob unInitAudioTrack releaseAudio stop stop")
-        val iterator = mAVChannels.iterator()
-        var channel: AVChannel? = null
-        while (iterator.hasNext()) {
-            d("RecvAudioJob", "startConnectJob unInitAudioTrack releaseAudio stop stop-----")
-            val next = iterator.next()
-            if (next.mChannel == avChannel) {
-                next.stop()
-                channel = next
-                if (next.mAvIndex >= 0) {
-                    AVAPIs.avClientStop(next.mAvIndex)
-                }
-
-                break
-            }
+        val channel = mAVChannels.firstOrNull { it.mChannel == avChannel } ?: return
+        channel.stop()
+        if (channel.mAvIndex >= 0) {
+            AVAPIs.avClientStop(channel.mAvIndex)
         }
         mAVChannels.remove(channel)
     }
 
     internal fun setPlayMode(channel: Int, playMode: PlayMode = PlayMode.PLAY_LIVE) {
-        val iterator = mAVChannels.iterator()
-        while (iterator.hasNext()) {
-            val avChannel = iterator.next()
-            if (avChannel.mChannel == channel) {
-                Liotc.d("PlaybackMonitor", "setPlayMode playback audio playMode=${playMode}")
-                avChannel.playMode = playMode
-                break
-            }
+        mAVChannels.firstOrNull { it.mChannel == channel }?.apply {
+            Liotc.d("PlaybackMonitor", "setPlayMode playMode=$playMode")
+            this.playMode = playMode
         }
     }
 
     internal fun setVoiceType(channel: Int, voiceType: VoiceType = VoiceType.ONE_WAY_VOICE) {
-        val iterator = mAVChannels.iterator()
-        while (iterator.hasNext()) {
-            val avChannel = iterator.next()
-            if (avChannel.mChannel == channel) {
-                avChannel.setVoiceType(voiceType)
-                break
-            }
-        }
+        mAVChannels.firstOrNull { it.mChannel == channel }?.setVoiceType(voiceType)
     }
 
-    /**开启视频直播*/
     @Synchronized
     internal fun startShow(
         context: Context?,
@@ -1252,80 +726,38 @@ open class Camera(
         ratation: Int = 0,
         withYuv: Boolean = false
     ) {
-        val iterator = mAVChannels.iterator()
-        while (iterator.hasNext()) {
-            val avChannel = iterator.next()
-            if (avChannel.mChannel == channel) {
-                avChannel.startShow(context, ratation, withYuv)
-                break
-            }
-        }
+        mAVChannels.firstOrNull { it.mChannel == channel }
+            ?.startShow(context, ratation, withYuv)
     }
 
     @Synchronized
     internal fun stopShow(channel: Int) {
-        d(TAG, "stopShowstopShowstopShow channel=$channel")
-        val iterator = mAVChannels.iterator()
-        while (iterator.hasNext()) {
-            val avChannel = iterator.next()
-            if (avChannel.mChannel == channel) {
-                avChannel.stopShow()
-                break
-            }
-        }
+        mAVChannels.firstOrNull { it.mChannel == channel }?.stopShow()
     }
 
     @Synchronized
     internal fun changeQualityStopDecoderVideo(channel: Int, changeing: Boolean = false) {
-        val iterator = mAVChannels.iterator()
-        while (iterator.hasNext()) {
-            val avChannel = iterator.next()
-            if (avChannel.mChannel == channel) {
-                avChannel.changeQualityStopDecoderVideo(changeing)
-                break
-            }
-        }
+        mAVChannels.firstOrNull { it.mChannel == channel }
+            ?.changeQualityStopDecoderVideo(changeing)
     }
 
-    //设置音频播放
     @Synchronized
     internal fun setAudioTrackStatus(context: Context?, channel: Int, status: Boolean) {
-        val iterator = mAVChannels.iterator()
-        while (iterator.hasNext()) {
-            val avChannel = iterator.next()
-            if (avChannel.mChannel == channel) {
-                avChannel.setAudioTrackStatus(context, status, LocalRecordHelper.recording)
-                break
-            }
-        }
+        mAVChannels.firstOrNull { it.mChannel == channel }
+            ?.setAudioTrackStatus(context, status, LocalRecordHelper.recording)
     }
 
-    //设置音频录制(发送音频)
     @Synchronized
     internal fun setAudioRecordStatus(context: Context?, channel: Int, status: Boolean) {
-        val iterator = mAVChannels.iterator()
-        while (iterator.hasNext()) {
-            val avChannel = iterator.next()
-            if (avChannel.mChannel == channel) {
-                avChannel.setAudioRecordStatus(context, status)
-                break
-            }
-        }
+        mAVChannels.firstOrNull { it.mChannel == channel }?.setAudioRecordStatus(context, status)
     }
 
-    //释放音频资源
     internal fun releaseAudio(channel: Int) {
-        val iterator = mAVChannels.iterator()
-        while (iterator.hasNext()) {
-            val avChannel = iterator.next()
-            if (avChannel.mChannel == channel) {
-                avChannel.releaseAudio()
-                break
-            }
-        }
+        mAVChannels.firstOrNull { it.mChannel == channel }?.releaseAudio()
     }
 
-    //开启录像
+    /*------------------------------- 录像 -------------------------------*/
+
     internal fun startRecord(
         context: Context?,
         channel: Int,
@@ -1334,33 +766,21 @@ open class Camera(
         height: Int,
         onResultCallback: OnResultCallback<RecordStatus>? = null
     ) {
-        val iterator = mAVChannels.iterator()
-        while (iterator.hasNext()) {
-            val avChannel = iterator.next()
-            if (avChannel.mChannel == channel) {
-
-                LocalRecordHelper.startRecord(
-                    context,
-                    file,
-                    width,
-                    height,
-                    avChannel,
-                    onResultCallback
-                )
-                return
-            }
+        val ch = mAVChannels.firstOrNull { it.mChannel == channel }
+        if (ch == null) {
+            onResultCallback?.onResult(RecordStatus.VIDEO_CODEC_NULL)
+            return
         }
-        onResultCallback?.onResult(RecordStatus.VIDEO_CODEC_NULL)
+        LocalRecordHelper.startRecord(context, file, width, height, ch, onResultCallback)
     }
 
-    //关闭录像
     internal fun stopRecord() {
         Liotc.d("stopRecord", "stopRecord")
         LocalRecordHelper.stopRecord()
-
     }
 
-    //发送音频文件
+    /*------------------------------- 文件传输 -------------------------------*/
+
     fun sendFile(
         context: Context?,
         channel: Int,
@@ -1370,12 +790,12 @@ open class Camera(
         file: String?,
         date: Long = System.currentTimeMillis() / 1000
     ) {
-        if (name.isNullOrEmpty() || alias.isNullOrEmpty() || file.isNullOrEmpty() || mSendFileUri != null || !mSendFile.isNullOrEmpty()) {
+        if (name.isNullOrEmpty() || alias.isNullOrEmpty() || file.isNullOrEmpty() ||
+            mSendFileUri != null || !mSendFile.isNullOrEmpty()
+        ) {
             onAVChannelSendFileStatus(SendFileStatus.RDSENDER_STATE_STOP, 0, 0, 0)
             return
         }
-        //通知设备开始发送音频文件
-
         sendSendFileOrder(channel, name, alias, tracks, date)
         mAvSendFileChannel = channel
         mSendFile = file
@@ -1392,11 +812,12 @@ open class Camera(
         file: Uri?,
         date: Long = System.currentTimeMillis() / 1000
     ) {
-        if (name.isNullOrEmpty() || alias.isNullOrEmpty() || file == null || mSendFileUri != null || !mSendFile.isNullOrEmpty()) {
+        if (name.isNullOrEmpty() || alias.isNullOrEmpty() || file == null ||
+            mSendFileUri != null || !mSendFile.isNullOrEmpty()
+        ) {
             onAVChannelSendFileStatus(SendFileStatus.RDSENDER_STATE_STOP, 0, 0, 0)
             return
         }
-        //通知设备开始发送音频文件
         sendSendFileOrder(channel, name, alias, tracks, date)
         mAvSendFileChannel = channel
         mSendFileUri = file
@@ -1405,53 +826,34 @@ open class Camera(
     }
 
     private fun startSendFile() {
-        d(TAG, "开始发送音频文件 channel[$mAVChannels]")
-        val iterator = mAVChannels.iterator()
-        while (iterator.hasNext()) {
-            val channel = iterator.next()
-            if (channel.mChannel == mAvSendFileChannel) {
-                if (!mSendFile.isNullOrEmpty()) {
-                    d(TAG, "开始发送音频文件 channel[$mAVChannels],file[$mSendFile]")
-                    channel.startSendFile(mSendFileContext?.get(), mSendFile)
-                } else if (mSendFileUri != null) {
-                    d(TAG, "开始发送音频文件 channel[$mAVChannels],uri[$mSendFileUri]")
-                    channel.startSendFile(mSendFileContext?.get(), mSendFileUri)
-                }
-                break
-            }
+        val channel = mAVChannels.firstOrNull { it.mChannel == mAvSendFileChannel } ?: return
+        if (!mSendFile.isNullOrEmpty()) {
+            channel.startSendFile(mSendFileContext?.get(), mSendFile)
+        } else if (mSendFileUri != null) {
+            channel.startSendFile(mSendFileContext?.get(), mSendFileUri)
         }
     }
 
-    //停止发送文件
     fun stopSendFile(channelIndex: Int) {
-        val iterator = mAVChannels.iterator()
-        while (iterator.hasNext()) {
-            val channel = iterator.next()
-            if (channel.mChannel == channelIndex) {
-                channel.releaseSendFile()
-                mSendFileContext = null
-                mSendFile = null
-                mSendFileUri = null
-                mAvSendFileChannel = null
-                break
-            }
-        }
+        val channel = mAVChannels.firstOrNull { it.mChannel == channelIndex } ?: return
+        channel.releaseSendFile()
+        mSendFileContext = null
+        mSendFile = null
+        mSendFileUri = null
+        mAvSendFileChannel = null
     }
 
-    //下载文件
     fun downFile(context: Context?, channelIndex: Int, srcFile: FileDirectory, dstFile: String?) {
         downFile(context, channelIndex, srcFile.file, dstFile)
     }
 
     fun downFile(context: Context?, channelIndex: Int, srcFile: String?, dstFile: String?) {
-        if (srcFile.isNullOrEmpty() || dstFile.isNullOrEmpty() || !mDownloadDstFile.isNullOrEmpty() || mDownloadDstUri != null || !mDownloadSrcFile.isNullOrEmpty()) {
+        if (srcFile.isNullOrEmpty() || dstFile.isNullOrEmpty() ||
+            !mDownloadDstFile.isNullOrEmpty() || mDownloadDstUri != null ||
+            !mDownloadSrcFile.isNullOrEmpty()
+        ) {
             onAVChanneldownloadFileStatus(
-                DownLoadFileStatus.DOWNLOAD_STATE_ERROR,
-                0,
-                0,
-                0,
-                dstFile,
-                null
+                DownLoadFileStatus.DOWNLOAD_STATE_ERROR, 0, 0, 0, dstFile, null
             )
             return
         }
@@ -1463,20 +865,17 @@ open class Camera(
         sendDownloadFileOrder(channelIndex)
     }
 
-    //下载文件
     fun downFile(context: Context?, channelIndex: Int, srcFile: FileDirectory, dstUri: Uri?) {
         downFile(context, channelIndex, srcFile.file, dstUri)
     }
 
     fun downFile(context: Context?, channelIndex: Int, srcFile: String?, dstUri: Uri?) {
-        if (srcFile.isNullOrEmpty() || dstUri == null || !mDownloadDstFile.isNullOrEmpty() || mDownloadDstUri != null || !mDownloadSrcFile.isNullOrEmpty()) {
+        if (srcFile.isNullOrEmpty() || dstUri == null ||
+            !mDownloadDstFile.isNullOrEmpty() || mDownloadDstUri != null ||
+            !mDownloadSrcFile.isNullOrEmpty()
+        ) {
             onAVChanneldownloadFileStatus(
-                DownLoadFileStatus.DOWNLOAD_STATE_ERROR,
-                0,
-                0,
-                0,
-                null,
-                dstUri
+                DownLoadFileStatus.DOWNLOAD_STATE_ERROR, 0, 0, 0, null, dstUri
             )
             return
         }
@@ -1488,103 +887,139 @@ open class Camera(
         sendDownloadFileOrder(channelIndex)
     }
 
-    //下载文件
     private fun startDownloadFile() {
-        val iterator = mAVChannels.iterator()
-        while (iterator.hasNext()) {
-            val channel = iterator.next()
-            Liotc.d(
-                "downFile",
-                "mAvDownloadFileChannel=$mAvDownloadFileChannel,channelIndex=$${channel.mAvIndex},channel=${channel.mChannel}"
+        val channel = mAVChannels.firstOrNull { it.mChannel == mAvDownloadFileChannel } ?: return
+        if (!mDownloadDstFile.isNullOrEmpty()) {
+            channel.startDownloadFile(mDownloadSrcFile, mDownloadDstFile)
+        } else if (mDownloadDstUri != null) {
+            channel.startDownloadFile(
+                mDownloadFileContext?.get(), mDownloadSrcFile, mDownloadDstUri
             )
-
-            if (channel.mChannel == mAvDownloadFileChannel) {
-                if (!mDownloadDstFile.isNullOrEmpty()) {
-                    Liotc.d("downFile", "111")
-                    d(
-                        TAG,
-                        "开始下载文件 channel[$mAVChannels],src[${mDownloadSrcFile}],dst[$mDownloadDstFile]"
-                    )
-                    channel.startDownloadFile(mDownloadSrcFile, mDownloadDstFile)
-                } else if (mDownloadDstUri != null) {
-                    d(
-                        TAG,
-                        "开始下载文件 channel[$mAVChannels],src[${mDownloadSrcFile}],uri[$mDownloadDstUri]"
-                    )
-                    Liotc.d("downFile", "2222")
-                    channel.startDownloadFile(
-                        mDownloadFileContext?.get(),
-                        mDownloadSrcFile,
-                        mDownloadDstUri
-                    )
-                }
-                break
-            }
         }
     }
 
     fun stopDownloadFile(channelIndex: Int) {
-        val iterator = mAVChannels.iterator()
-        while (iterator.hasNext()) {
-            val channel = iterator.next()
-            if (channel.mChannel == channelIndex) {
-                channel.releaseDownloadFile()
-                mDownloadFileContext = null
-                mDownloadSrcFile = null
-                mDownloadDstUri = null
-                mDownloadDstFile = null
-                mAvDownloadFileChannel = null
-                break
-            }
-        }
+        val channel = mAVChannels.firstOrNull { it.mChannel == channelIndex } ?: return
+        channel.releaseDownloadFile()
+        mDownloadFileContext = null
+        mDownloadSrcFile = null
+        mDownloadDstUri = null
+        mDownloadDstFile = null
+        mAvDownloadFileChannel = null
     }
 
-    internal fun getAvChannel(avChannel: Int): AVChannel? {
-        return mAVChannels.singleOrNull { it.mChannel == avChannel }
-    }
+    internal fun getAvChannel(avChannel: Int): AVChannel? =
+        mAVChannels.firstOrNull { it.mChannel == avChannel }
 
     internal fun isMultiStreamSupport(channel: Int = 0) =
-        mAVChannels.singleOrNull { it.mChannel == channel }?.supportMultiStreamMode() ?: false
+        mAVChannels.firstOrNull { it.mChannel == channel }?.supportMultiStreamMode() ?: false
 
     fun supportTimeZone() = mTTimeZone?.supportTimeZone ?: false
     fun getTimeZoneGmtDiff() = mTTimeZone?.gmtDiff
 
     fun getTimeZoneData(): TTimeZone? {
-        if (mTTimeZone == null) {
-            getTimeZone()
-        } else {
-            return mTTimeZone
+        if (mTTimeZone == null) getTimeZone()
+        return mTTimeZone
+    }
+
+    fun getCheckYCount() = checkYCount
+
+    /*------------------------------- 广播分发 -------------------------------*/
+
+    private fun broadCameraSessionStatus(status: Int) {
+        mOnSessionChannelCallbacks.forEach { it.receiveSessionInfo(this, status) }
+    }
+
+    private fun broadCameraChannelInfo(channel: Int, status: Int) {
+        mOnSessionChannelCallbacks.forEach { it.receiveChannelInfo(this, channel, status) }
+    }
+
+    private fun broadCameraReceiverIOCtrlData(channel: Int, type: Int, data: ByteArray?) {
+        when (type) {
+            AVIOCTRLDEFs.IOTYPE_USER_IPCAM_PETS_AUDIO_FILE_SEND_RESP -> {
+                if (mAvSendFileChannel == channel) startSendFile()
+            }
+            AVIOCTRLDEFs.IOTYPE_USER_IPCAM_GETSUPPORTSTREAM_RESP -> {
+                mSupportStreamList.clear()
+                if (data == null || data.size < 4 || channel != DEFAULT_AV_CHANNEL) return
+                if (isMultiStreamSupport(channel)) {
+                    var num = data.littleInt(0)
+                    val offset = 4
+                    val eachSize = 8
+                    if ((data.size - offset) / eachSize != num) {
+                        num = (data.size - offset) / eachSize
+                    }
+                    (0 until num).forEach { index ->
+                        val start = index * eachSize + offset
+                        val stream = TSupportStream(
+                            data.littleShort(start).toInt(),
+                            data.littleShort(start + 2).toInt()
+                        )
+                        mSupportStreamList.add(stream)
+                        start(stream.channel, viewAccount, psw)
+                    }
+                }
+            }
+            AVIOCTRLDEFs.IOTYPE_USER_IPCAM_DOWNLOAD_FILE_RESP -> {
+                if (mAvDownloadFileChannel == channel) startDownloadFile()
+            }
+            AVIOCTRLDEFs.IOTYPE_USER_IPCAM_GET_TIMEZONE_RESP -> {
+                data.parseTimeZone()?.let { mTTimeZone = it }
+            }
+            AVIOCTRLDEFs.IOTYPE_USER_IPCAM_SET_TIMEZONE_RESP -> {
+                data.parseTimeZone()?.let { mTTimeZone = it }
+            }
         }
-        return null
+
+        mOnIOCallbacks.forEach {
+            it.receiveIOCtrlData(this, channel, type, data)
+        }
     }
 
-    private fun d(tag: String, msg: String) {
-        Liotc.d(tag, "$msg   uid[$uid]")
+    private fun broadCameraReceiveExtraInfo(
+        channel: Int,
+        type: Int,
+        recvFrame: Int,
+        dispFrame: Int
+    ) {
+        mOnExtraCallbacks.forEach { it.receiveExtraInfo(this, channel, type, recvFrame, dispFrame) }
     }
 
-    private fun i(tag: String, msg: String) {
-        Liotc.i(tag, "$msg   uid[$uid]")
+    private fun broadCameraReceiverFrameData(channel: Int, bitmap: Bitmap?) {
+        mOnFrameCallbacks.forEach { it.receiveFrameData(this, channel, bitmap) }
     }
 
-    private fun e(tag: String, msg: String) {
-        Liotc.e(tag, "$msg   uid[$uid]")
+    private fun broadCameraReceiverFrameData(channel: Int, bitmap: Bitmap?, time: Long) {
+        mOnFrameCallbacks.forEach { it.receiveFrameData(this, channel, bitmap, time) }
     }
 
+    private fun broadCameraReceiverFrameDataTime(time: Long) {
+        mOnFrameCallbacks.forEach { it.receiveFrameDataTime(time) }
+    }
+
+    private fun broadCameraReceiverFrameInfo(
+        channel: Int,
+        bitRate: Int,
+        franRate: Int,
+        onlineNumber: Int,
+        frameCount: Int,
+        incompleteFrameCount: Int
+    ) {
+        mOnFrameCallbacks.forEach {
+            it.receiveFrameInfo(
+                this, channel, bitRate.toLong(), franRate,
+                onlineNumber, frameCount, incompleteFrameCount
+            )
+        }
+    }
+
+    /*------------------------------- IAVChannelListener 实现 -------------------------------*/
 
     override fun onAVChannelStatus(channel: Int, status: Int) {
         broadCameraChannelInfo(channel, status)
     }
 
-    private val OPT_AVChannelRecv = 5055
     override fun onAVChannelRecv(channel: Int, type: Int, data: ByteArray?) {
-        d("Monitor", "onAVChannelRecv broadCameraReceiverIOCtrlData")
-//        val message = handler.obtainMessage()
-//        val bundle = Bundle()
-//        bundle.putInt("channel",channel)
-//        bundle.putInt("type",type)
-//        bundle.putByteArray("data",data)
-//        message.what = OPT_AVChannelRecv
-//        handler.sendMessage(message)
         broadCameraReceiverIOCtrlData(channel, type, data)
     }
 
@@ -1618,20 +1053,12 @@ open class Camera(
         incompleteFrameCount: Int
     ) {
         broadCameraReceiverFrameInfo(
-            channel,
-            bitRate,
-            franRate,
-            onlineNumber,
-            frameCount,
-            incompleteFrameCount
+            channel, bitRate, franRate, onlineNumber, frameCount, incompleteFrameCount
         )
     }
 
     override fun onAVChannelRecordStatus(status: RecordStatus, file: String?, time: Int) {
-        val iterator = mIAVChannelRecordStatus.iterator()
-        while (iterator.hasNext()) {
-            iterator.next().onAVChannelRecordStatus(status, file, time)
-        }
+        mIAVChannelRecordStatus.forEach { it.onAVChannelRecordStatus(status, file, time) }
     }
 
     override fun onAVChannelSendFileStatus(
@@ -1640,12 +1067,10 @@ open class Camera(
         sendTotal: Int,
         progress: Int
     ) {
-        val iterator = mSendFileStatusCallbacks.iterator()
-        while (iterator.hasNext()) {
-            iterator.next()?.onAvChannelSendFileStatus(status, total, sendTotal, progress)
+        mSendFileStatusCallbacks.forEach {
+            it.onAvChannelSendFileStatus(status, total, sendTotal, progress)
         }
     }
-
 
     override fun onAVChanneldownloadFileStatus(
         status: DownLoadFileStatus,
@@ -1655,22 +1080,15 @@ open class Camera(
         dstFilePath: String?,
         dstUri: Uri?
     ) {
-        d(TAG, "onAVChanneldownloadFileStatus[${mDownloadFileStatusCallbacks.size}]")
-        val iterator = mDownloadFileStatusCallbacks.iterator()
-        while (iterator.hasNext()) {
-            iterator.next()?.onAvChannelDownloadFileStatus(
-                status,
-                total,
-                downloadTotal,
-                progress,
-                dstFilePath,
-                dstUri
+        mDownloadFileStatusCallbacks.forEach {
+            it.onAvChannelDownloadFileStatus(
+                status, total, downloadTotal, progress, dstFilePath, dstUri
             )
         }
-        if (status == DownLoadFileStatus.DOWNLOAD_STATE_FINISH
-            || status == DownLoadFileStatus.DOWNLOAD_STATE_CANCEL
-            || status == DownLoadFileStatus.DOWNLOAD_STATE_CLOSED
-            || status == DownLoadFileStatus.DOWNLOAD_STATE_ERROR
+        if (status == DownLoadFileStatus.DOWNLOAD_STATE_FINISH ||
+            status == DownLoadFileStatus.DOWNLOAD_STATE_CANCEL ||
+            status == DownLoadFileStatus.DOWNLOAD_STATE_CLOSED ||
+            status == DownLoadFileStatus.DOWNLOAD_STATE_ERROR
         ) {
             mDownloadDstFile = null
             mDownloadDstUri = null
@@ -1692,5 +1110,9 @@ open class Camera(
         onAudioListener?.onAudioRecordVolume(volume)
     }
 
-    fun getCheckYCount() = checkYCount
+    /*------------------------------- 日志 -------------------------------*/
+
+    private fun d(tag: String, msg: String) = Liotc.d(tag, "$msg   uid[$uid]")
+    private fun i(tag: String, msg: String) = Liotc.i(tag, "$msg   uid[$uid]")
+    private fun e(tag: String, msg: String) = Liotc.e(tag, "$msg   uid[$uid]")
 }

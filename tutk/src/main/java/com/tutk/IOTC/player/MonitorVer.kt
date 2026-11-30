@@ -862,10 +862,30 @@ class MonitorVer @JvmOverloads constructor(
         mMonitorThread?.stopThread()
 
         mRenderJob?.cancel()
+        // 归还最后一帧到复用池
+        swapFrame(null)
     }
 
     override fun receiveFrameData(camera: Camera?, avChannel: Int, bmp: Bitmap?) {
 
+    }
+
+    /** 替换当前帧，并把旧帧归还复用池 */
+    private fun swapFrame(bmp: Bitmap?) {
+        val holder = mSurHolder
+        if (holder != null) {
+            synchronized(holder) { recycleAndReplaceFrame(bmp) }
+        } else {
+            recycleAndReplaceFrame(bmp)
+        }
+    }
+
+    private fun recycleAndReplaceFrame(bmp: Bitmap?) {
+        val old = mLastFrame
+        mLastFrame = bmp
+        if (old != null && old !== bmp) {
+            FrameBitmapPool.recycle(old)
+        }
     }
 
     override fun receiveFrameData(camera: Camera?, avChannel: Int, bmp: Bitmap?, time: Long) {
@@ -878,7 +898,7 @@ class MonitorVer @JvmOverloads constructor(
                 "receiveFrameData success [$avChannel],[$mAvChannel],[${bmp == null}]"
             )
 
-            mLastFrame = bmp
+            swapFrame(bmp)
 
             if (mRenderJob == null || mRenderJob?.isActive != true || !isRunning) {
                 Liotc.d("Monitor", "restart render job")
