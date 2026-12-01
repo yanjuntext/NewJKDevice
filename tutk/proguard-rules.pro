@@ -34,6 +34,7 @@
 -keep class com.tutk.IOTC.AVAbort { *; }
 -keep class com.tutk.IOTC.LocalRecording { *; }
 -keep class com.tutk.IOTC.Camera { *; }
+-keep class com.tutk.IOTC.CameraProvider { *; }
 -keep class com.tutk.IOTC.AVIOCTRLDEFs { *; }
 -keep class com.tutk.IOTC.RDCTRLDEFs { *; }
 -keep class com.tutk.IOTC.AVFrame { *; }
@@ -79,8 +80,9 @@
 -keep class com.jkapp.android.media.VideoDecoder { *; }
 -keep class com.qxt.yuv420.LibyuvUtils { *; }
 -keep class com.encoder.util.EncSpeex { *; }
--keep class com.decoder.util.DecMpeg4 { *; }
+-keep class com.decoder.util.** { *; }
 -keep class com.tutk.libSLC.AcousticEchoCanceler { *; }
+-keep class com.video.decode.MultiDeviceDecoder { *; }
 
 # ---------- WebRTC/AEC 桥接层 ----------
 -keep class com.tutk.webtrc.** { *; }
@@ -90,6 +92,7 @@
 -keep class com.android.aec.** { *; }
 -keep class com.tutk.liblocalrecorder.** { *; }
 -keep class com.jkapp.mediaconvert.** { *; }
+-keep class com.jkapp.localrecording.** { *; }
 -keep class com.google.protobuf.** { *; }
 
 # ---------- 枚举 values/valueOf 兜底 ----------
@@ -104,6 +107,7 @@
 -dontwarn com.google.protobuf.**
 -dontwarn com.tutk.liblocalrecorder.**
 -dontwarn com.jkapp.mediaconvert.**
+-dontwarn com.jkapp.localrecording.**
 
 # 禁用代码压缩（shrink），仅做混淆重命名。
 # 本库大量使用 JNI/反射，且作为 JitPack 依赖供第三方调用，

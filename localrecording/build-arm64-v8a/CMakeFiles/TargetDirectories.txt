@@ -1,0 +1,8 @@
+D:/wyj-git/NewJKDevice/localrecording/build-arm64-v8a/CMakeFiles/edit_cache.dir
+D:/wyj-git/NewJKDevice/localrecording/build-arm64-v8a/CMakeFiles/rebuild_cache.dir
+D:/wyj-git/NewJKDevice/localrecording/build-arm64-v8a/src/CMakeFiles/jk_local_recording.dir
+D:/wyj-git/NewJKDevice/localrecording/build-arm64-v8a/src/CMakeFiles/edit_cache.dir
+D:/wyj-git/NewJKDevice/localrecording/build-arm64-v8a/src/CMakeFiles/rebuild_cache.dir
+D:/wyj-git/NewJKDevice/localrecording/build-arm64-v8a/src/mp4v2/CMakeFiles/mp4v2.dir
+D:/wyj-git/NewJKDevice/localrecording/build-arm64-v8a/src/mp4v2/CMakeFiles/edit_cache.dir
+D:/wyj-git/NewJKDevice/localrecording/build-arm64-v8a/src/mp4v2/CMakeFiles/rebuild_cache.dir

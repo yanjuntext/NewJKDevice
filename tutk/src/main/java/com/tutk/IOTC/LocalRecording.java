@@ -1,6 +1,6 @@
 package com.tutk.IOTC;
 
-import com.tutk.liblocalrecorder.LocalRecorder;
+import com.jkapp.localrecording.LocalRecorder;
 import com.jkapp.mediaconvert.AudioEncoder;
 
 import java.io.File;
@@ -124,7 +124,8 @@ public class LocalRecording {
 
     public boolean startRecording(int var1, String var2, boolean var3) {
         if (var1 != AVFrame.MEDIA_CODEC_VIDEO_H264
-                && var1 != AVFrame.MEDIA_CODEC_VIDEO_H265) {
+                && var1 != AVFrame.MEDIA_CODEC_VIDEO_H265
+                && var1 != AVFrame.MEDIA_CODEC_VIDEO_MJPEG) {
 //            Liotc.INSTANCE.e("LocalRecording", "Can not support the video codec : " + var1);
             return false;
         } else {
@@ -158,12 +159,14 @@ public class LocalRecording {
                 this.bt = var2;
                 if (var1 == AVFrame.MEDIA_CODEC_VIDEO_H265) {
                     this.bu.Open(var2, 2);
+                } else if (var1 == AVFrame.MEDIA_CODEC_VIDEO_MJPEG) {
+                    this.bu.Open(var2, 3);
                 } else {
                     this.bu.Open(var2, 1);
                 }
 //                Liotc.INSTANCE.e("LocalRecording", "555");
                 if (!this.bs) {
-                    this.bu.SetAudioTrack(this.bh, this.bg);
+                    this.bu.SetAudioTrack(this.bg, this.bh);
                 }
 //                Liotc.INSTANCE.e("LocalRecording", "666");
                 if (this.bd.buffer == null) {

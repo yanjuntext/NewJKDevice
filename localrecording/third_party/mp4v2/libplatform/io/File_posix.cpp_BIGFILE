@@ -1,0 +1,177 @@
+#include "libplatform/impl.h"
+
+namespace mp4v2 { namespace platform { namespace io {
+
+///////////////////////////////////////////////////////////////////////////////
+
+class StandardFileProvider : public FileProvider
+{
+public:
+    StandardFileProvider();
+
+    bool open( std::string name, Mode mode );
+    bool seek( Size pos );
+    bool read( void* buffer, Size size, Size& nin, Size maxChunkSize );
+    bool write( const void* buffer, Size size, Size& nout, Size maxChunkSize );
+    bool close();
+
+private:
+    bool         _seekg;
+    bool         _seekp;
+    std::fstream _fstream;
+    FILE *mp4_fd = NULL;
+	
+	//////////
+public:
+	void SetRealTimeMode(int32_t _iMode);
+	int32_t GetRealTimeMode( void );
+	bool GetRealTimeData( uint8_t** pui8Data, uint64_t* _pui64DataSize);
+	uint64_t GetPositonOfBuf( void );
+	uint64_t GetTailPositonOfBuf( void );
+	void RecordAllBufNonius( void );
+	uint64_t GetLastAllBufNonius( void );
+};
+
+///////////////////////////////////////////////////////////////////////////////
+
+StandardFileProvider::StandardFileProvider()
+    : _seekg ( false )
+    , _seekp ( false )
+{
+}
+
+bool
+StandardFileProvider::open( std::string name, Mode mode )
+{
+    /* ios::openmode om = ios::binary; */
+    /* printf("name : %s\n", name.c_str() ); */
+    long long int tmp_p;
+    sscanf(name.c_str(), "%lld", &tmp_p );
+    char *p;
+    p = (char*)tmp_p;
+    /* printf("p : %p\n", p ); */
+    switch( mode ) {
+        case MODE_UNDEFINED:
+        case MODE_READ:
+        default:
+            mp4_fd = fmemopen( p, 1024*1024*10, "r" );
+            _seekg = true;
+            _seekp = false;
+            break;
+
+        case MODE_MODIFY:
+            mp4_fd = fmemopen( p, 1024*1024*10, "r+" );
+            _seekg = true;
+            _seekp = true;
+            break;
+
+        case MODE_CREATE:
+            /* mp4_fd = fmemopen( (char*)name.c_str(), 1024*1024*10, "w+" ); */
+            mp4_fd = fmemopen( p, 1024*1024*10, "w+" );
+            /* mp4_fd = fopen( (char*)name.c_str(), "w+" ); */
+            _seekg = true;
+            _seekp = true;
+            /* printf("=========> delete file \n"); */
+            /* unlink(name.c_str()); */
+            break;
+    }
+    /* printf("%s@%d ==================> mp4_fd :%d\n", __FILE__, __LINE__, mp4_fd ); */
+
+    /* _fstream.open( name.c_str(), om ); */
+    return mp4_fd==NULL?true:false;
+}
+
+bool
+StandardFileProvider::seek( Size pos )
+{
+    int ret = -1;
+    if( _seekg ){
+        ret = fseek( mp4_fd, pos, SEEK_SET );
+        /* printf("%s@%d : ret = %d, Pos = %lld\n", __func__, __LINE__, ret, pos ); */
+    }
+    if( _seekp ){
+        ret = fseek( mp4_fd, pos, SEEK_SET );
+        /* printf("%s@%d : ret = %d, Pos = %lld\n", __func__, __LINE__, ret, pos ); */
+    }
+    return ret?true:false;
+}
+
+bool
+StandardFileProvider::read( void* buffer, Size size, Size& nin, Size maxChunkSize )
+{
+    nin = fread( (char*)buffer, 1, size, mp4_fd );
+    return nin<=0?true:false;
+}
+
+bool
+StandardFileProvider::write( const void* buffer, Size size, Size& nout, Size maxChunkSize )
+{
+    nout = fwrite( (char*)buffer, 1, size, mp4_fd );
+    return nout!=size?true:false;
+}
+
+bool
+StandardFileProvider::close()
+{
+    /* _fstream.close(); */
+    return fclose( mp4_fd )!=0?true:false;
+}
+
+///////////////////////////////////////////////////////////////////////////////
+
+FileProvider&
+FileProvider::standard()
+{
+    return *new StandardFileProvider();
+}
+
+///////////////////////////////////////////////////////////////////////////////
+
+//////////////////////////////////////////////////
+
+///////////////////////////////////////////////////////////////////////////////
+
+void 
+StandardFileProvider::SetRealTimeMode(int32_t _iMode)
+{
+}
+
+int32_t 
+StandardFileProvider::GetRealTimeMode( void )
+{
+	return MP4_NORMAL;
+}
+
+bool 
+StandardFileProvider::GetRealTimeData( uint8_t** pui8Data, uint64_t* _pui64DataSize)
+{
+	return false;
+}
+
+uint64_t 
+StandardFileProvider::GetPositonOfBuf( void )
+{
+	return 0;
+}
+
+uint64_t 
+StandardFileProvider::GetTailPositonOfBuf( void )
+{
+	return 0;
+}
+
+uint64_t 
+StandardFileProvider::GetLastAllBufNonius( void )
+{
+	return 0;
+}
+
+void 
+StandardFileProvider::RecordAllBufNonius( void )
+{
+}
+
+///////////////////////////////////////////////////////////////////////////////
+
+
+}}} // namespace mp4v2::platform::io

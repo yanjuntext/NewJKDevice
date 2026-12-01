@@ -110,6 +110,14 @@ internal const val LAG_CHECK_INTERVAL_MS = 10_000L
 /** 连续解码失败多少次后重建解码器（用于兜底分辨率/画质切换） */
 internal const val MAX_DECODE_FAIL_BEFORE_RECREATE = 3
 
+/**
+ * MJPEG 解码降采样上限：源图任一边超过该上限才用 inSampleSize 降采样。
+ * 1080p 及以下保持原分辨率（画质不损失），3MP/4K 等高分辨率 MJPEG 才降，
+ * 避免单帧 Bitmap 内存暴涨、软解耗时过长。
+ */
+internal const val MAX_MJPEG_DECODE_WIDTH = 1920
+internal const val MAX_MJPEG_DECODE_HEIGHT = 1080
+
 // ===========================================================================
 // 主线程视频回调分发器
 // ===========================================================================
@@ -556,31 +564,15 @@ class RecvVideoJob(
                         }
 
                         AVFrame.MEDIA_CODEC_VIDEO_MJPEG -> {
-                            // MJPEG 每帧独立，不需要 I 帧过滤
+                            // MJPEG 每帧独立，本身即关键帧。强制 I 帧标志后统一走
+                            // VideoFrameQueue → DecodeVideoJob 解码管线，
+                            // 避免在接收线程同步软解阻塞后续帧接收。
                             isWaitFirstIFrame = false
-                            if (LocalRecordHelper.recording
-                                && LocalRecordHelper.isRecordingOwner(avChannel)
-                            ) {
-                                LocalRecordHelper.recordVideoFrame(
-                                    fram.frmData,
-                                    fram.frmSize,
-                                    true
-                                )
-                            }
-                            try {
-                                val bmp = BitmapFactory.decodeByteArray(
-                                    framData, 0, nReadSize
-                                )
-                                dispatcher.postFrameData(
-                                    avChannel?.mChannel ?: -1,
-                                    bmp,
-                                    fram.deviceCurrentTime
-                                )
-                                avChannel?.lastFrame = bmp
-                            } catch (e: Exception) {
-                                e("decode mjpeg fail", e)
-                            }
-                            delay(32L)
+                            fram.flags = (fram.flags.toInt() or
+                                    AVFrame.IPC_FRAME_FLAG_IFRAME).toByte()
+                            nPrevFrmNo = currFrmNo
+                            avChannel?.videoFPS = (avChannel?.videoFPS ?: 0) + 1
+                            avChannel?.VideoFrameQueue?.addLast(fram)
                         }
                     }
                 }
@@ -1091,6 +1083,33 @@ class DecodeVideoJob(
                     }
                 }
 
+                AVFrame.MEDIA_CODEC_VIDEO_MJPEG -> {
+                    val bmp = decodeMjpeg(frmData, avFrameSize)
+                    if (bmp != null) {
+                        avChannel?.videoFPS = (avChannel?.videoFPS ?: 0) + 1
+                        decodedInWindow++
+                        dispatcher.postFrameData(
+                            avChannel?.mChannel ?: -1,
+                            bmp,
+                            mAvFrame.deviceCurrentTime
+                        )
+                        avChannel.lastFrame = bmp
+                    }
+
+                    if (LocalRecordHelper.recording
+                        && LocalRecordHelper.isRecordingOwner(avChannel)
+                    ) {
+                        LocalRecordHelper.recordVideoFrame(
+                            _data,
+                            avFrameSize,
+                            true
+                        )
+                    }
+
+                    // 解码与录像都已完成，尽早释放原始 JPEG 数据
+                    mAvFrame.frmData = null
+                }
+
                 AVFrame.MEDIA_CODEC_VIDEO_MPEG4 -> {
                     if (!isMpeg4Init && frmData.size >= 27) {
                         val w = ((frmData[23].toInt() and 0xF) shl 9) or
@@ -1191,6 +1210,62 @@ class DecodeVideoJob(
         mVideoBuffer = null
         mYuvData = null
         mArgbData = null
+    }
+
+    /**
+     * MJPEG 软解：先只读尺寸并按上限降采样，再用复用池 Bitmap 做 inBitmap 内存复用。
+     *
+     * 返回的 Bitmap 归调用方所有（来自 [FrameBitmapPool] 或新建），
+     * 由 dispatcher 在切帧时归还复用池，调用方不要长时间持有。
+     */
+    private fun decodeMjpeg(data: ByteArray, size: Int): Bitmap? {
+        if (size <= 0) return null
+
+        val opts = BitmapFactory.Options()
+        try {
+            // 第一遍只读尺寸（不分配像素）
+            opts.inJustDecodeBounds = true
+            BitmapFactory.decodeByteArray(data, 0, size, opts)
+            val srcW = opts.outWidth
+            val srcH = opts.outHeight
+            if (srcW <= 0 || srcH <= 0) return null
+
+            // inSampleSize 只能是 2 的幂次：按上限算出最小降采样倍率
+            var sample = 1
+            while (srcW / sample > MAX_MJPEG_DECODE_WIDTH ||
+                srcH / sample > MAX_MJPEG_DECODE_HEIGHT
+            ) {
+                sample *= 2
+            }
+            opts.inSampleSize = sample
+
+            // 第二遍拿到采样后的精确输出尺寸，保证 inBitmap 尺寸完全匹配
+            BitmapFactory.decodeByteArray(data, 0, size, opts)
+            val outW = opts.outWidth
+            val outH = opts.outHeight
+            if (outW <= 0 || outH <= 0) return null
+
+            val pooled = FrameBitmapPool.obtain(outW, outH)
+            opts.inJustDecodeBounds = false
+            opts.inBitmap = pooled
+
+            return try {
+                BitmapFactory.decodeByteArray(data, 0, size, opts) ?: run {
+                    FrameBitmapPool.recycle(pooled)
+                    null
+                }
+            } catch (ex: Exception) {
+                // inBitmap 复用失败（ROM 实现差异等极少见）：归还后回退普通解码
+                FrameBitmapPool.recycle(pooled)
+                opts.inBitmap = null
+                runCatching {
+                    BitmapFactory.decodeByteArray(data, 0, size, opts)
+                }.getOrNull()
+            }
+        } catch (ex: Exception) {
+            e("decode mjpeg fail", ex)
+            return null
+        }
     }
 
     private fun cleanup() {
