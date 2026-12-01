@@ -66,6 +66,7 @@ public class a implements AudioManager.OnAudioFocusChangeListener {
         this.c = var1;
         this.g = var3.value();
         this.f = 160;
+        JkAecLoader.install();
         WebRtcUtil.init((long) this.g);
         this.A = var2;
         this.r = var4;

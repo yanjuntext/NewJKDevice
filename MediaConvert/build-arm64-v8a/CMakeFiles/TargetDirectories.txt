@@ -1,0 +1,6 @@
+D:/wyj-git/NewJKDevice/MediaConvert/build-arm64-v8a/CMakeFiles/edit_cache.dir
+D:/wyj-git/NewJKDevice/MediaConvert/build-arm64-v8a/CMakeFiles/rebuild_cache.dir
+D:/wyj-git/NewJKDevice/MediaConvert/build-arm64-v8a/src/CMakeFiles/speex.dir
+D:/wyj-git/NewJKDevice/MediaConvert/build-arm64-v8a/src/CMakeFiles/jk_media_convert.dir
+D:/wyj-git/NewJKDevice/MediaConvert/build-arm64-v8a/src/CMakeFiles/edit_cache.dir
+D:/wyj-git/NewJKDevice/MediaConvert/build-arm64-v8a/src/CMakeFiles/rebuild_cache.dir
