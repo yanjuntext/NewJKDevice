@@ -89,7 +89,7 @@
 -keep class com.ingenic.** { *; }
 -keep class com.android.aec.** { *; }
 -keep class com.tutk.liblocalrecorder.** { *; }
--keep class com.tutk.libmediaconvert.** { *; }
+-keep class com.jkapp.mediaconvert.** { *; }
 -keep class com.google.protobuf.** { *; }
 
 # ---------- 枚举 values/valueOf 兜底 ----------
@@ -103,7 +103,7 @@
 -dontwarn com.android.aec.**
 -dontwarn com.google.protobuf.**
 -dontwarn com.tutk.liblocalrecorder.**
--dontwarn com.tutk.libmediaconvert.**
+-dontwarn com.jkapp.mediaconvert.**
 
 # 禁用代码压缩（shrink），仅做混淆重命名。
 # 本库大量使用 JNI/反射，且作为 JitPack 依赖供第三方调用，

@@ -1,9 +1,7 @@
 package com.tutk.IOTC;
 
 import com.tutk.liblocalrecorder.LocalRecorder;
-import com.tutk.libmediaconvert.AudioConvert;
-import com.tutk.libmediaconvert.AudioEncoder;
-import com.tutk.libmediaconvert.VideoDecoder;
+import com.jkapp.mediaconvert.AudioEncoder;
 
 import java.io.File;
 
@@ -125,8 +123,8 @@ public class LocalRecording {
     }
 
     public boolean startRecording(int var1, String var2, boolean var3) {
-        if (var1 != VideoDecoder.VideoCodec.VIDEO_CODEC_H264.getValue()
-                && var1 != VideoDecoder.VideoCodec.VIDEO_CODEC_HEVC.getValue()) {
+        if (var1 != AVFrame.MEDIA_CODEC_VIDEO_H264
+                && var1 != AVFrame.MEDIA_CODEC_VIDEO_H265) {
 //            Liotc.INSTANCE.e("LocalRecording", "Can not support the video codec : " + var1);
             return false;
         } else {
@@ -158,7 +156,7 @@ public class LocalRecording {
                 }
 //                Liotc.INSTANCE.e("LocalRecording", "4444");
                 this.bt = var2;
-                if (var1 == VideoDecoder.VideoCodec.VIDEO_CODEC_HEVC.getValue()) {
+                if (var1 == AVFrame.MEDIA_CODEC_VIDEO_H265) {
                     this.bu.Open(var2, 2);
                 } else {
                     this.bu.Open(var2, 1);
@@ -176,7 +174,7 @@ public class LocalRecording {
 //                    }
                 }
 
-                if (var1 == VideoDecoder.VideoCodec.VIDEO_CODEC_HEVC.getValue()) {
+                if (var1 == AVFrame.MEDIA_CODEC_VIDEO_H265) {
                     var5 = this.bd.bw;
                     synchronized(this.bd.bw) {
                         if(bd.buffer != null) {
@@ -194,7 +192,7 @@ public class LocalRecording {
 
                 this.bv = new AudioEncoder();
                 int var18 = this.bi == 8 ? 0 : 1;
-                this.bv.create(AudioConvert.AudioCodec.AUDIO_CODEC_AAC_RAW, this.bg, var18, this.bh == 1 ? 0 : 1);
+                this.bv.create(134, this.bg, var18, this.bh == 1 ? 0 : 1);
                 this.br = false;
                 this.bq = true;
             }

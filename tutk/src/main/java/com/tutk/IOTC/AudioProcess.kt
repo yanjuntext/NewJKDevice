@@ -1,8 +1,7 @@
 package com.tutk.IOTC
 
-import com.tutk.libmediaconvert.AudioConvert
-import com.tutk.libmediaconvert.AudioDecoder
-import com.tutk.libmediaconvert.AudioEncoder
+import com.jkapp.mediaconvert.AudioDecoder
+import com.jkapp.mediaconvert.AudioEncoder
 
 /**
  * @Author: wangyj
@@ -85,15 +84,12 @@ class AudioProcess {
                 }
 
                 try {
-                    decoder.create(
-                        AudioConvert.AudioCodec.getAudioCodec(codeId),
+                    isInitialized = decoder.create(
+                        codeId,
                         sample_rate,
                         sample_fmt,
                         channel_fmt
                     )
-                    // 假设 create 成功，标记为已初始化
-                    // （若 create 内部失败并抛出异常，则不会执行到此行）
-                    isInitialized = true
                 } catch (e: Throwable) {
                     // 创建失败，保持 isInitialized = false
                     // 可打印日志
@@ -169,34 +165,35 @@ class AudioProcess {
 
                 var success = false
                 try {
-                    encoder.create(AudioConvert.AudioCodec.getAudioCodec(var1), var2, var3, var4)
-                    q = var1
+                    if (encoder.create(var1, var2, var3, var4)) {
+                        q = var1
 
-                    when (q) {
-                        134, 135, 136 -> {
-                            r = 512
-                            m = 65535
-                            success = true
-                        }
-                        137, 138, 143 -> {
-                            r = 320
-                            m = 2048
-                            success = true
-                        }
-                        139 -> {
-                            r = 640
-                            m = 160
-                            success = true
-                        }
-                        140 -> {
-                            r = t
-                            m = s
-                            success = true
-                        }
-                        141 -> {
-                            r = 320
-                            m = 38
-                            success = true
+                        when (q) {
+                            134, 135, 136 -> {
+                                r = 512
+                                m = 65535
+                                success = true
+                            }
+                            137, 138, 143 -> {
+                                r = 320
+                                m = 2048
+                                success = true
+                            }
+                            139 -> {
+                                r = 640
+                                m = 160
+                                success = true
+                            }
+                            140 -> {
+                                r = t
+                                m = s
+                                success = true
+                            }
+                            141 -> {
+                                r = 320
+                                m = 38
+                                success = true
+                            }
                         }
                     }
                 } catch (e: Throwable) {

@@ -165,9 +165,17 @@ public:
             }
             off += (p - (in + off)) + len;
             if (len <= 0) continue;
-            if (av_packet_from_data(dec_pkt_, const_cast<uint8_t*>(p), len) < 0) break;
+
+            // 分配带 AV_INPUT_BUFFER_PADDING_SIZE padding 的 buffer，避免 bitstream reader 越界读
+            if (av_new_packet(dec_pkt_, len) < 0) break;
+            memcpy(dec_pkt_->data, p, len);
             if (avcodec_send_packet(dec_ctx_, dec_pkt_) < 0) { av_packet_unref(dec_pkt_); break; }
             av_packet_unref(dec_pkt_);
+
+            // receive 前先 unref，保证 frame->buf[0] 为 null。若上一轮 receive_frame 返回
+            // AVERROR_INVALIDDATA 时 frame 可能已被部分填充且未清空，下一轮会触发
+            // decode.c 的 av_assert0(!frame->buf[0]) -> abort（SIGABRT）。
+            av_frame_unref(dec_frame_);
             while (avcodec_receive_frame(dec_ctx_, dec_frame_) == 0) {
                 w += dump_frame(out + w, outCap - w);
                 av_frame_unref(dec_frame_);

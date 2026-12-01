@@ -7,7 +7,6 @@ import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
 import androidx.annotation.RequiresPermission
-import com.decoder.util.G711Code
 import com.tutk.IOTC.*
 import com.tutk.IOTC.status.PlayMode
 import com.tutk.IOTC.status.VoiceType
@@ -776,7 +775,7 @@ class SendAudioJob(
                                 ch.playAcousticEchoCanceler(inG711BufByte, size)
                             }
                             if (size > 0) {
-                                size = G711Code.encode(inG711BufByte, 0, size, outG711Buf)
+                                size = audioProcessHelper.encode(inG711BufByte, size, outG711Buf)
                                 if (size > 0) {
                                     val frameInfo = getAudioInfo(
                                         AVFrame.MEDIA_CODEC_AUDIO_G711A.toShort(), flag.toByte()
@@ -918,7 +917,12 @@ internal class AudioProcessHelper {
 
     fun encode(data: ByteArray?, outData: ByteArray): Int {
         if (data == null || data.isEmpty()) return 0
-        return mAudioProcess.mEncode.encode(data, data.size, outData)
+        return encode(data, data.size, outData)
+    }
+
+    fun encode(data: ByteArray?, size: Int, outData: ByteArray): Int {
+        if (data == null || size <= 0 || data.size < size) return 0
+        return mAudioProcess.mEncode.encode(data, size, outData)
     }
 
     fun unEncode() {

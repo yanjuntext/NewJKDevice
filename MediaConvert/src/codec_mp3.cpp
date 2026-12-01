@@ -5,6 +5,7 @@
 #include "mc_codec.h"
 
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <vector>
 
@@ -54,7 +55,9 @@ public:
     int decode(const uint8_t* in, int inSize, uint8_t* out, int outCap) override {
         if (!ready_ || !in || !out || inSize <= 0) return 0;
 
-        if (av_packet_from_data(pkt_, const_cast<uint8_t*>(in), inSize) < 0) return 0;
+        // 分配带 padding 的 buffer，避免 bitstream reader 越界读
+        if (av_new_packet(pkt_, inSize) < 0) return 0;
+        memcpy(pkt_->data, in, inSize);
         if (avcodec_send_packet(ctx_, pkt_) < 0) {
             av_packet_unref(pkt_);
             return 0;
@@ -62,6 +65,8 @@ public:
         av_packet_unref(pkt_);
 
         int written = 0;
+        // receive 前先 unref，防止上一轮返回错误时 frame 残留 buf -> av_assert0(!buf[0]) abort
+        av_frame_unref(frame_);
         while (avcodec_receive_frame(ctx_, frame_) == 0) {
             const int ns = frame_->nb_samples;
             const int ch = frame_->ch_layout.nb_channels;
