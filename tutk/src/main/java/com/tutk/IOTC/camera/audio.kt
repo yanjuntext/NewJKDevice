@@ -825,6 +825,11 @@ class SendAudioJob(
             } else {
                 isRunning = false
             }
+
+            // 监听态下内层录音循环被跳过，主动让出 CPU，避免外层 while 忙等空转
+            if (avChannel?.audioRecordStatus != true) {
+                delay(20L)
+            }
         }
     }
 
