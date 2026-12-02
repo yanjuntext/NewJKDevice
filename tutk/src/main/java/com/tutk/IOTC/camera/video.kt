@@ -1443,8 +1443,14 @@ internal object LocalRecordHelper {
                 }
 
                 if (recording && isActive) {
-                    mLocalRecord.setRecorderVideoTrack(width, height)
-                    mLocalRecord.startRecording(codeId, fileName, true)
+                    // startRecording 内部会 wait 音频环境(最长 1s)与第一个 I 帧
+                    // (GOP 通常 1~2s)。这些阻塞 wait 不能落在 Main 线程，否则
+                    // 点击录像的瞬间 UI 会卡 1~2 秒。移到 IO 线程等待，
+                    // Main 立即返回，录像在 I 帧到达后照常开始。
+                    withContext(Dispatchers.IO) {
+                        mLocalRecord.setRecorderVideoTrack(width, height)
+                        mLocalRecord.startRecording(codeId, fileName, true)
+                    }
                     startRecording = true
                     mRecordTime = 0
 

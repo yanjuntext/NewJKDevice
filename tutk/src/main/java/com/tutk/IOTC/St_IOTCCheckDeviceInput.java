@@ -6,4 +6,5 @@ import androidx.annotation.Keep;
 public class St_IOTCCheckDeviceInput {
     public int authenticationType;
     public String authKey;
+    public String deviceRegion;
 }

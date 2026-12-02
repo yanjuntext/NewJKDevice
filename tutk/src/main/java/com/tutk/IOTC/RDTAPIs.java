@@ -38,27 +38,27 @@ public class RDTAPIs {
 	public static final int	RDT_ER_ALREADY_INITIALIZED				=-10001;
 
 	/** The number of RDT channels has reached maximum.
-	* Please use RDT_Set_Max_Channel_Number() to set up the max number of RDT channels.
-	* By default, the maximum channel number is #MAX_DEFAULT_RDT_CHANNEL_NUMBER. */
+	 * Please use RDT_Set_Max_Channel_Number() to set up the max number of RDT channels.
+	 * By default, the maximum channel number is #MAX_DEFAULT_RDT_CHANNEL_NUMBER. */
 	public static final int	RDT_ER_EXCEED_MAX_CHANNEL				=-10002;
 
 	/** Insufficient memory for allocation */
 	public static final int	RDT_ER_MEM_INSUFF						=-10003;
 
 	/** RDT module fails to create threads. Please check if OS has ability to
-	* create threads for RDT module. */
+	 * create threads for RDT module. */
 	public static final int	RDT_ER_FAIL_CREATE_THREAD				=-10004;
 
 	/** RDT module fails to create Mutexs when doing initialization. Please check
-	* if OS has sufficient Mutexs for RDT module. */
+	 * if OS has sufficient Mutexs for RDT module. */
 	public static final int	RDT_ER_FAIL_CREATE_MUTEX				=-10005;
 
 	/** RDT channel has been destroyed. Probably caused by local or remote site
-	* calls RDT_Destroy(), or remote site has closed IOTC session. */
+	 * calls RDT_Destroy(), or remote site has closed IOTC session. */
 	public static final int	RDT_ER_RDT_DESTROYED					=-10006;
 
 	/** The specified timeout has expired during the execution of some RDT module service.
-	* For most cases, it is caused by slow response of remote site or network connection issues */
+	 * For most cases, it is caused by slow response of remote site or network connection issues */
 	public static final int	RDT_ER_TIMEOUT							=-10007;
 
 	/** The specified RDT channel ID is valid */
@@ -91,36 +91,36 @@ public class RDTAPIs {
 	/** The remote site called RDT_Create_Exit() so the RDT channel exit creating. */
 	public static final int	RDT_ER_REMOTE_EXIT						=-10016;
 
-    /** The RDT write buffer is full. Try again after min 1ms  this Error code only return when RDT_Set_Max_SendBuff_Size is be set. */
-    public static final int RDT_ER_SEND_BUFFER_FULL                 =-10017;
+	/** The RDT write buffer is full. Try again after min 1ms  this Error code only return when RDT_Set_Max_SendBuff_Size is be set. */
+	public static final int	RDT_ER_SEND_BUFFER_FULL					=-10017;
 
-    /** All RDT connection should call RDT_Abort or RDT_Destroy before doing RDT_Deinitialize  */
-    public static final int RDT_ER_UNCLOSED_CONNECTION_DETECTED     =-10018;
+	/**All RDT connection should call RDT_Abort or RDT_Destroy before doing RDT_Deinitialize */
+	public static final int	RDT_ER_UNCLOSED_CONNECTION_DETECTED		=-10018;
 
-    /** RDT module is currently deinitializing. It is not necessary to re-deinitialize. */
-    public static final int RDT_ER_DEINITIALIZING                   =-10019;
+	/** RDT module is currently deinitializing. It is not necessary to re-deinitialize. */
+	public static final int	RDT_ER_DEINITIALIZING					=-10019;
 
-    /** RDT fails to initialize DTLS module. */
-    public static final int RDT_ER_FAIL_INITIALIZE_DTLS             =-10020;
+	/** RDT fails to initialize DTLS module. */
+	public static final int	RDT_ER_FAIL_INITIALIZE_DTLS				=-10020;
 
-    /** RDT fails to create safe channel */
-    public static final int RDT_ER_CREATE_DTLS_FAIL                 =-10021;
+	/** RDT fails to create safe channel */
+	public static final int	RDT_ER_CREATE_DTLS_FAIL		            =-10021;
 
-    /** The API operation is invalid */
-    public static final int RDT_ER_OPERATION_IS_INVALID             =-10022;
+	/** The API operation is invalid */
+	public static final int	RDT_ER_OPERATION_IS_INVALID				=-10022;
 
-    /** Remote RDT not support DTLS*/
-    public static final int RDT_ER_REMOTE_NOT_SUPPORT_DTLS          =-10023;
+	/** Remote RDT not support DTLS */
+	public static final int	RDT_ER_REMOTE_NOT_SUPPORT_DTLS			=-10023;
 
-    /** Remote RDT need connect with DTLS */
-	public static final int	RDT_ER_LOCAL_NOT_SUPPORT_DTLS				    =-10024;
+	/** Remote RDT need connect with DTLS */
+	public static final int	RDT_ER_LOCAL_NOT_SUPPORT_DTLS			=-10024;
 
 	//RDTApis interface
 	@Deprecated public native static int RDT_GetRDTApiVer(); //save as Little endian
 	public native static String RDT_GetRDTApiVersionString();
 	public native static int RDT_Initialize();		//return max RDT_ID
 	public native static int RDT_DeInitialize();
-    @Deprecated public native static int RDT_Create(int nSessID, int TimeOut_ms, int ChID);
+	@Deprecated public native static int  RDT_Create(int nSessID, int TimeOut_ms, int ChID);
 	public native static int RDT_Create_Exit(int nSessID, int ChID);
 	public native static int RDT_Destroy(int RDT_ID);
 	public native static int RDT_Write(int RDT_ID, byte[] data, int dataSize);
@@ -130,27 +130,28 @@ public class RDTAPIs {
 	public native static int  RDT_Abort(int nRDT_ID);
 	public native static void RDT_Set_Max_Channel_Number(int nMaxChannelNum);
 	public native static void RDT_Set_Log_Path(String path, int maxSize);
-    public native static int RDT_Set_Log_Attr(St_LogAttr logAttr);
 	public native static int RDT_Set_Max_Pending_ACK_Number(int RDT_ID, int nMaxNumber);
 	public native static int RDT_Set_Max_SendBuffer_Size(int nRDTChannelID, int nMaxSendBufferSize);
 	public native static int RDT_Set_MaxPacketDataSize(int nMaxSize);
+	public native static int RDT_Set_SendMode(int nRDTChannelID, RDTSendMode sendMode);
 	public native static int RDT_Flush(int RDT_ID);
 
-    public native static int  RDT_Server_Create(int nIOTCSessionID, int nIOTCChannelID, rdtServerAuthCb pfxServerAuthFn, Object userArg, int nTimeoutMs);
-    public native static int  RDT_Client_Create(int nIOTCSessionID, int nIOTCChannelID, rdtClientAuthCb pfxClientAuthFn, Object userArg, int nTimeoutMs);
+	public native static int  RDT_Server_Create(int nIOTCSessionID, int nIOTCChannelID, rdtServerAuthCb pfxServerAuthFn, Object userArg, int nTimeoutMs);
+	public native static int  RDT_Client_Create(int nIOTCSessionID, int nIOTCChannelID, rdtClientAuthCb pfxClientAuthFn, Object userArg, int nTimeoutMs);
+	public native static int  RDT_Set_Log_Attr(St_LogAttr logAttr);
 
-    public interface rdtServerAuthCb {
-        void onRdtServerAuth(String account, String[] password, Object userArg);
-    }
-    public interface rdtClientAuthCb {
-        void onRdtClientAuth(String[] account, String[] password, Object userArg);
-    }
+	public interface rdtServerAuthCb {
+		void onRdtServerAuth(String account, String[] password, Object userArg);
+	}
+	public interface rdtClientAuthCb {
+		void onRdtClientAuth(String[] account, String[] password, Object userArg);
+	}
 
 	/* Obsoleted in 2011.10.3  */
 	//public native int RDT_BufSizeInQueue(int RDT_ID);
 
 
 	static {
-        LoadLibrary.load("RDTAPIs");
+		LoadLibrary.load("RDTAPIs");
 	}
 }

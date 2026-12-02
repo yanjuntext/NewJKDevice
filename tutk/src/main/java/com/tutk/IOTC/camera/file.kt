@@ -267,7 +267,13 @@ internal class SendFileJob(
             } finally {
                 d("finally: rdtId=$rdtId, totalSent=$nTotalSendNum, fileSize=$fileSize")
                 if (rdtId >= 0) {
-                    runCatching { RDTAPIs.RDT_Destroy(rdtId) }
+                    runCatching {
+//                        val abortResult = RDTAPIs.RDT_Abort(rdtId)
+                        val destroyResult = RDTAPIs.RDT_Destroy(rdtId)
+                        e("RDT_Destroy destroyResult=${destroyResult}")
+                    }.onFailure {
+                        e("RDT_Destroy failed rdtId=$rdtId err=${it.message}")
+                    }
                     d("RDT_Destroy rdtId=$rdtId")
                 }
                 mFis = null
@@ -661,8 +667,15 @@ internal class DownFileJob(
             } finally {
                 d("finally: rdtId=$rdtId, readTotal=$readTotal, total=$total")
                 if (rdtId >= 0) {
-                    delay(100)
-                    runCatching { RDTAPIs.RDT_Destroy(rdtId) }
+//                    delay(100)
+                    runCatching {
+//                        val abortResult = RDTAPIs.RDT_Abort(rdtId)
+                        val destroyResult = RDTAPIs.RDT_Destroy(rdtId)
+//                        e("RDT_Destroy destroyResult=${destroyResult} abortResult=$abortResult")
+                        e("RDT_Destroy destroyResult=${destroyResult}")
+                    }.onFailure {
+                        e("RDT_Destroy failed rdtId=$rdtId err=${it.message}")
+                    }
                     d("RDT_Destroy rdtId=$rdtId")
                 }
                 this@DownFileJob.srcFile = null

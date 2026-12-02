@@ -23,6 +23,8 @@ public class St_AVClientStartOutConfig {
     public int two_way_streaming;
     public int sync_recv_data;
     public int security_mode; //0:simple 1:DTLS
+    public int video_on_connect;
+    public int audio_on_connect;
 
     @Override
     public String toString() {
@@ -32,6 +34,8 @@ public class St_AVClientStartOutConfig {
                 ", two_way_streaming=" + two_way_streaming +
                 ", sync_recv_data=" + sync_recv_data +
                 ", security_mode=" + security_mode +
+                ", video_on_connect=" + video_on_connect +
+                ", audio_on_connect=" + audio_on_connect +
                 '}';
     }
 }

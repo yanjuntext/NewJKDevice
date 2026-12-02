@@ -40,5 +40,7 @@ public class St_SInfoEx {
 	public int		NetState;
 	public byte[]	RemoteWANIP=new byte[17];//RemoteWANIP[17]
 	public int		RemoteWANPort;
-	public byte 	isUseAuthkey;
+	public byte 		isNebula;
+	public byte		isUseAuthkey;
+	public byte		dataTransmitMode; // 1:Integrity mode, 2:Compatibility mode
 }
