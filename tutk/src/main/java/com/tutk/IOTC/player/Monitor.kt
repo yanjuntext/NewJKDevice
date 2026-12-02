@@ -228,9 +228,9 @@ class Monitor @JvmOverloads constructor(
 
     /**设置充满全屏*/
     private fun _setFullScreen() {
-        Liotc.d("Monitor", "_setFullScreen 1 wr=${widthRation} hr=${heightRation}")
+//        Liotc.d("Monitor", "_setFullScreen 1 wr=${widthRation} hr=${heightRation}")
         if (nScreenWidth != 0 && nScreenHeight != 0) {
-            Liotc.d("Monitor", "_setFullScreen 2")
+//            Liotc.d("Monitor", "_setFullScreen 2")
             isFullScreen = false
             val cHeight = nScreenWidth * heightRation / widthRation
             if (cHeight >= nScreenHeight) {
@@ -299,11 +299,11 @@ class Monitor @JvmOverloads constructor(
         mCamera?.setPlayMode(mAvChannel, mPlayMode)
         mCamera?.setVoiceType(mAvChannel, mVoiceType)
         registerAVChannelRecordStatus(mAVChannelRecordStatus)
-        Liotc.d("Monitor", "attachCamera")
-        Liotc.d("Monitor", "renderJob--------->attachCamera")
-        Liotc.d("Monitor", "renderJob  surfaceIsDestroy=$surfaceIsDestroy")
+//        Liotc.d("Monitor", "attachCamera")
+//        Liotc.d("Monitor", "renderJob--------->attachCamera")
+//        Liotc.d("Monitor", "renderJob  surfaceIsDestroy=$surfaceIsDestroy")
         if (!surfaceIsDestroy) {
-            Liotc.d("Monitor", "renderJob  surfaceIsDestroy=$surfaceIsDestroy ---------")
+//            Liotc.d("Monitor", "renderJob  surfaceIsDestroy=$surfaceIsDestroy ---------")
             renderJob(holder)
         }
     }
@@ -329,7 +329,7 @@ class Monitor @JvmOverloads constructor(
     fun setWidthHeightRation(widthRation: Int, heightRation: Int) {
         this.widthRation = widthRation
         this.heightRation = heightRation
-        Liotc.d("Monitor", "setWidthHeightRation wr=${this.widthRation} hr=${this.heightRation}")
+//        Liotc.d("Monitor", "setWidthHeightRation wr=${this.widthRation} hr=${this.heightRation}")
     }
 
     /**
@@ -352,7 +352,7 @@ class Monitor @JvmOverloads constructor(
 
     /**播放视频*/
     fun startShow() {
-        Liotc.d("Monitor", "send Audio Codec")
+//        Liotc.d("Monitor", "send Audio Codec")
         mCamera?.registerSessionChannelCallback(this)
         mCamera?.registerIOCallback(this)
         mCamera?.registerFrameCallback(this)
@@ -377,7 +377,7 @@ class Monitor @JvmOverloads constructor(
     private fun resendAudioCodec() {
         val camera = mCamera
         if (camera == null || mAvChannel < 0) {
-            Liotc.d("Monitor", "audio codec retry cancel, camera=$camera avChannel=$mAvChannel")
+//            Liotc.d("Monitor", "audio codec retry cancel, camera=$camera avChannel=$mAvChannel")
             cancelAudioCodecRetry()
             return
         }
@@ -491,12 +491,12 @@ class Monitor @JvmOverloads constructor(
     private fun renderJob(holder: SurfaceHolder) {
         runCatching {
             if (isRunning && mMonitorThread?.isThreadRunning() == true) {
-                Liotc.d("Monitor", "renderJob is Running return [$isRunning]")
+//                Liotc.d("Monitor", "renderJob is Running return [$isRunning]")
                 return
             }
-            Liotc.d("Monitor", "surfaceDestroyed 1 renderJob=$canDraw")
+//            Liotc.d("Monitor", "surfaceDestroyed 1 renderJob=$canDraw")
             if (!canDraw) return
-            Liotc.d("Monitor", "renderJob running")
+//            Liotc.d("Monitor", "renderJob running")
             isRunning = true
 
             mMonitorThread = object : MonitorThread(surfaceHolder = holder) {
@@ -508,10 +508,10 @@ class Monitor @JvmOverloads constructor(
 
                     while (isThreadRunning()) {
                         if (mCamera == null) break
-                        Liotc.d(
-                            "Monitor",
-                            "renderJob -----[mLastFrame=${mLastFrame != null}],[${mLastFrame?.isRecycled == false}],canDraw=$canDraw"
-                        )
+//                        Liotc.d(
+//                            "Monitor",
+//                            "renderJob -----[mLastFrame=${mLastFrame != null}],[${mLastFrame?.isRecycled == false}],canDraw=$canDraw"
+//                        )
                         if (!isThreadRunning()) {
                             break
                         }
@@ -523,10 +523,10 @@ class Monitor @JvmOverloads constructor(
                                         videoCanvas?.let { canvas ->
 
                                             mLastFrame?.let { bitmap ->
-                                                Liotc.d(
-                                                    "Monitor",
-                                                    "drawBitmap width=${bitmap.width} height=${bitmap.height}"
-                                                )
+//                                                Liotc.d(
+//                                                    "Monitor",
+//                                                    "drawBitmap width=${bitmap.width} height=${bitmap.height}"
+//                                                )
                                                 if (isThreadRunning() && !bitmap.isRecycled) {
                                                     canvas.drawColor(Color.BLACK)
                                                     canvas.drawBitmap(
@@ -933,18 +933,18 @@ class Monitor @JvmOverloads constructor(
 
     override fun receiveFrameData(camera: Camera?, avChannel: Int, bmp: Bitmap?, time: Long) {
         if (avChannel != mAvChannel) {
-            Liotc.d("Monitor", "receiveFrameData error [$avChannel],[$mAvChannel],[${bmp == null}]")
+//            Liotc.d("Monitor", "receiveFrameData error [$avChannel],[$mAvChannel],[${bmp == null}]")
         }
         if (avChannel == mAvChannel) {
-            Liotc.d(
-                "Monitor",
-                "receiveFrameData success [$avChannel],[$mAvChannel],[${bmp == null}]"
-            )
+//            Liotc.d(
+//                "Monitor",
+//                "receiveFrameData success [$avChannel],[$mAvChannel],[${bmp == null}]"
+//            )
 
 
             if (mMonitorThread?.isThreadRunning() != true && !surfaceIsDestroy) {
-                Liotc.d("Monitor", "restart render job")
-                Liotc.d("Monitor", "renderJob--------->receiveFrameData")
+//                Liotc.d("Monitor", "restart render job")
+//                Liotc.d("Monitor", "renderJob--------->receiveFrameData")
                 renderJob(holder)
             }
 
@@ -966,10 +966,10 @@ class Monitor @JvmOverloads constructor(
             if ((bmp?.width ?: 0) > 0 && (bmp?.height
                     ?: 0) > 0 && (nScreenHeight != mCurVideoHeight || nScreenWidth != mCurVideoWidth)
             ) {
-                Liotc.d(
-                    "Monitor",
-                    "screen[${nScreenWidth},${nScreenHeight}],video[${mCurVideoWidth},${mCurVideoHeight}]"
-                )
+//                Liotc.d(
+//                    "Monitor",
+//                    "screen[${nScreenWidth},${nScreenHeight}],video[${mCurVideoWidth},${mCurVideoHeight}]"
+//                )
 
 
                 mCurVideoWidth = nScreenWidth
@@ -992,7 +992,7 @@ class Monitor @JvmOverloads constructor(
                 vBottom = mRectCanvas.bottom
 
                 mCurrentScale = 1f
-                Liotc.d("Monitor", "_setFullScreen receiveFrameData[$isFullScreen]")
+//                Liotc.d("Monitor", "_setFullScreen receiveFrameData[$isFullScreen]")
             }
 
             if (isFullScreen) {

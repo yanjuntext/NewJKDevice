@@ -516,6 +516,10 @@ internal class DownFileJob(
                 rdtId = RDTAPIs.RDT_Create(sid, DOWNLOAD_WAIT_TIME, 3)
                 d("RDT_Create rdtId=$rdtId srcFile=$srcFile")
                 if (rdtId < 0) {
+                    if(rdtId == RDTAPIs.RDT_ER_CHANNEL_OCCUPIED){
+                        val rdtCreateExitResult = RDTAPIs.RDT_Create_Exit(sid,3)
+                        d("RDT_Create_Exit rdtCreateExitResult=$rdtCreateExitResult")
+                    }
                     emitStatus(DownLoadFileStatus.DOWNLOAD_STATE_ERROR, 0, 0, 0, dstFile, dstUri)
                     errorEmitted = true
                     return@launch
@@ -669,10 +673,10 @@ internal class DownFileJob(
                 if (rdtId >= 0) {
 //                    delay(100)
                     runCatching {
-//                        val abortResult = RDTAPIs.RDT_Abort(rdtId)
+                        val abortResult = RDTAPIs.RDT_Abort(rdtId)
                         val destroyResult = RDTAPIs.RDT_Destroy(rdtId)
-//                        e("RDT_Destroy destroyResult=${destroyResult} abortResult=$abortResult")
-                        e("RDT_Destroy destroyResult=${destroyResult}")
+                        e("RDT_Destroy destroyResult=${destroyResult} abortResult=$abortResult")
+//                        e("RDT_Destroy destroyResult=${destroyResult}")
                     }.onFailure {
                         e("RDT_Destroy failed rdtId=$rdtId err=${it.message}")
                     }

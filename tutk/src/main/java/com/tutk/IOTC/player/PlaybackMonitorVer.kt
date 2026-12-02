@@ -673,10 +673,10 @@ class PlaybackMonitorVer @JvmOverloads constructor(
 
                     while (isThreadRunning()) {
                         if (mCamera == null) break
-                        Liotc.d(
-                            "Monitor",
-                            "renderJob -----[${mLastZoomTime != null}],[${mLastFrame?.isRecycled == false}],canDraw=$canDraw"
-                        )
+//                        Liotc.d(
+//                            "Monitor",
+//                            "renderJob -----[${mLastZoomTime != null}],[${mLastFrame?.isRecycled == false}],canDraw=$canDraw"
+//                        )
                         if (!isThreadRunning()) {
                             break
                         }

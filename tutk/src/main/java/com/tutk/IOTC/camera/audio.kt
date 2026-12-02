@@ -851,14 +851,18 @@ class SendAudioJob(
                 startAudioInfo(mSendAudioChannelIndex)
             )
         }
-        if (mSendAudioSessionIndex >= 0 && sid >= 0) {
-            if (isTwoWayVoiceType()) {
-                AVAPIs.avServExit(sid, mSendAudioSessionIndex)
-            } else {
-                IOTCAPIs.IOTC_Session_Channel_OFF(sid, mSendAudioSessionIndex)
-            }
-        }
         avChannel?.mAudioPlayer?.pauseAudioRecord()
+
+        // ONE_WAY / TWO_WAY 都必须停止设备端对讲 av 服务并关闭会话通道。
+        // 之前 TWO_WAY 分支只调 avServExit、漏掉了 avServStop + Channel_OFF，
+        // 导致设备端对讲 av 服务残留，退出直播后回放 PLAYCONTROL START 被设备直接回 END。
+        if (mSendAudioChannelIndex >= 0) {
+            AVAPIs.avServStop(mSendAudioChannelIndex)
+        }
+        if (mSendAudioSessionIndex >= 0 && sid >= 0) {
+            IOTCAPIs.IOTC_Session_Channel_OFF(sid, mSendAudioSessionIndex)
+        }
+
         mSendAudioChannelIndex = -1
         mSendAudioSessionIndex = -1
         mAudioPlayerInited = false

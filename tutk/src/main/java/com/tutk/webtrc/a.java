@@ -222,28 +222,10 @@ public class a implements AudioManager.OnAudioFocusChangeListener {
 
     public void f() {
         this.l = true;
-        if (this.v != null) {
-            try {
-                if (this.v.getRecordingState() != AudioRecord.RECORDSTATE_RECORDING) {
-                    this.v.startRecording();
-                }
-            } catch (Throwable var2) {
-                var2.printStackTrace();
-            }
-        }
     }
 
     public void g() {
         this.l = false;
-        if (this.v != null) {
-            try {
-                if (this.v.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) {
-                    this.v.stop();
-                }
-            } catch (Throwable var2) {
-                var2.printStackTrace();
-            }
-        }
     }
 
     public boolean h() {
@@ -432,9 +414,7 @@ public class a implements AudioManager.OnAudioFocusChangeListener {
                                     }
 
                                     a.this.a = System.currentTimeMillis();
-                                    if (a.this.l) {
-                                        a.this.v.startRecording();
-                                    }
+                                    a.this.v.startRecording();
                                     a.this.f = 60;
                                     long var9 = 0L;
                                     long var11 = 0L;
@@ -442,11 +422,6 @@ public class a implements AudioManager.OnAudioFocusChangeListener {
 
                                     while (true) {
                                         while (a.this.j) {
-                                            if (!a.this.l) {
-                                                Thread.sleep(20L);
-                                                continue;
-                                            }
-
                                             byte[] var40 = a.this.p.c();
                                             if (var40 == null) {
                                                 a.this.w = true;
