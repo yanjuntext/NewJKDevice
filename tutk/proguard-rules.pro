@@ -49,6 +49,13 @@
 -keep class com.tutk.IOTC.VSaaSPullStreamAttr { *; }
 -keep class com.tutk.IOTC.util.LoadLibrary { *; }
 
+# ---------- GIF 录制（对外 API：GifEncoder 编码器 / GifFrameBuffer 最近 N 秒缓冲） ----------
+# 二者是 com.tutk.IOTC 下的公开类，使用方直接 new + 调用（Monitor.saveRecentGif*
+# 不涉及这些类，但允许业务单独用它们做自定义录制）。无 JNI、无反射，
+# 保留类名与全部方法即可，内部类（BlockWriter 等）可正常混淆。
+-keep class com.tutk.IOTC.GifEncoder { *; }
+-keep class com.tutk.IOTC.GifFrameBuffer { *; }
+
 # ---------- 对外 API 包（bean/监听器/通道/播放器/状态/解析/工具） ----------
 -keep class com.tutk.bean.** { *; }
 -keep class com.tutk.IOTC.listener.** { *; }

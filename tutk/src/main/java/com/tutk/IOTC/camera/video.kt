@@ -118,6 +118,13 @@ internal const val MAX_DECODE_FAIL_BEFORE_RECREATE = 3
 internal const val MAX_MJPEG_DECODE_WIDTH = 1920
 internal const val MAX_MJPEG_DECODE_HEIGHT = 1080
 
+/**
+ * 停推检测阈值：相邻两个完整视频帧的到达间隔超过该值就打印停推日志。
+ * 正常 20fps 下帧间隔约 50ms，普通网络抖动一般 <300ms；
+ * 取 800ms 既能过滤抖动，又能捕捉设备端周期性停推（实测约 2s）。
+ */
+internal const val VIDEO_STALL_LOG_MS = 800L
+
 // ===========================================================================
 // 主线程视频回调分发器
 // ===========================================================================
@@ -352,6 +359,9 @@ class RecvVideoJob(
         var nLastFrmCountLog = 0
         // NB 清缓存是否可用（不可用时只告警一次，之后走 IO 线程的阻塞版）
         var cleanBufNbUnsupported = false
+        // ★ 停推检测：上一次收到完整视频帧的单调时钟时刻 + 期间连续 NOREADY 次数
+        var nLastRecvFrameAt = 0L
+        var nNoDataCount = 0
 
         val outBufSize = IntArray(1)
         val outFrmSize = IntArray(1)
@@ -500,6 +510,24 @@ class RecvVideoJob(
 
                     val currFrmNo = pFrmNo[0].toLong()
 
+                    // ★ 停推检测：相邻两个完整帧的到达间隔过大，说明设备/上行链路停止推流。
+                    // noData 很大 → SDK 一直拿不到数据（设备没推）；
+                    // noData 很小 → 期间有数据但都是不完整帧或被上层丢弃。
+                    val recvNow = SystemClock.uptimeMillis()
+                    if (nLastRecvFrameAt > 0L) {
+                        val gap = recvNow - nLastRecvFrameAt
+                        if (gap >= VIDEO_STALL_LOG_MS) {
+                            d(
+                                "video stall: gap=${gap}ms noData=${nNoDataCount}" +
+                                        " prevFrmNo=$nPrevFrmNo currFrmNo=$currFrmNo" +
+                                        " devTime=${fram.deviceCurrentTime}" +
+                                        " queue=${avChannel?.VideoFrameQueue?.mSize}"
+                            )
+                        }
+                    }
+                    nLastRecvFrameAt = recvNow
+                    nNoDataCount = 0
+
                     when (nCodecId) {
                         AVFrame.MEDIA_CODEC_VIDEO_H264,
                         AVFrame.MEDIA_CODEC_VIDEO_H265 -> {
@@ -583,6 +611,7 @@ class RecvVideoJob(
                 }
 
                 nReadSize == AVAPIs.AV_ER_DATA_NOREADY -> {
+                    nNoDataCount++
                     delay(32)
                     if (mNoFramIndex >= 0) {
                         mNoFramIndex++

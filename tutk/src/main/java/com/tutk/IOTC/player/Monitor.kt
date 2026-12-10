@@ -15,10 +15,13 @@ import android.view.GestureDetector
 import android.view.MotionEvent
 import android.view.SurfaceHolder
 import android.view.SurfaceView
+import android.view.ViewConfiguration
 import androidx.lifecycle.LifecycleObserver
 import com.tutk.IOTC.AVIOCTRLDEFs
 import com.tutk.IOTC.Camera
 import com.tutk.IOTC.FrameBitmapPool
+import com.tutk.IOTC.GifEncoder
+import com.tutk.IOTC.GifFrameBuffer
 import com.tutk.IOTC.Liotc
 import com.tutk.IOTC.camera.VideoQuality
 import com.tutk.IOTC.listener.*
@@ -69,6 +72,10 @@ class Monitor @JvmOverloads constructor(
 
     private var mOrigDist = 0f
     private var mLastZoomTime = 0L
+
+    /**判定双指/滑动的最小距离*/
+    private val mTouchSlop = ViewConfiguration.get(context).scaledTouchSlop
+
     private var mCurrentScale = 1.0f
     private var mCurrentMaxScale = DEFAULT_MAX_ZOOM_SCALE
 
@@ -86,6 +93,23 @@ class Monitor @JvmOverloads constructor(
 
     @Volatile
     private var mLastFrame: Bitmap? = null
+
+    /**是否保留最后一帧画面：开启后离开直播时缓存当前帧，再次进入且未收到新帧时先绘制它*/
+    @Volatile
+    private var isKeepLastFrame = false
+
+    /**缓存帧是否已过期：收到新帧后置 true，缓存一次后置 false，避免重复拷贝*/
+    @Volatile
+    private var isKeepFrameDirty = false
+
+    /**当前缓存的归属键（camera.uid + 通道）：缓存帧跟随 camera，不同设备/通道互不影响*/
+    @Volatile
+    private var keepFrameKey: String? = null
+
+    /**GIF 环形缓冲：保存最近几秒的画面，可随时导出成 GIF；null 表示未开启*/
+    @Volatile
+    private var gifBuffer: GifFrameBuffer? = null
+
     private var mCamera: Camera? = null
     private var mAvChannel = -1
 
@@ -131,9 +155,16 @@ class Monitor @JvmOverloads constructor(
 
     var isRecording = false
 
-    /**宽高比例*/
+    /**宽高比例（实际生效的比例）*/
     private var widthRation = 16
     private var heightRation = 9
+
+    /**手动设置的比例，供 useFrameRatio 关闭时使用*/
+    private var manuallyWidthRation = 16
+    private var manuallyHeightRation = 9
+
+    /**是否按视频帧(bitmap)的宽高比显示，默认关闭，关闭时使用 setWidthHeightRation 设置的比例（默认 16:9）*/
+    private var useFrameRatio = false
 
     /**是否使用libyuv解析图片*/
     var withYuv = false
@@ -158,7 +189,11 @@ class Monitor @JvmOverloads constructor(
     private var isDefaultFull = true
     private var isFirstDefaultFull = false
 
-    private fun setDefaultFull(isFull: Boolean) {
+    /**
+     * 是否首次显示时按比例铺满屏幕（超出部分裁剪）。
+     * 关闭后首次显示按真实宽高比完整显示画面（横屏/竖屏都会留出黑边）。
+     */
+    fun setDefaultFull(isFull: Boolean) {
         isDefaultFull = isFull
     }
 
@@ -209,11 +244,15 @@ class Monitor @JvmOverloads constructor(
 
                 //双击
                 override fun onDoubleTap(e: MotionEvent): Boolean {
-                    Liotc.d("Monitor", "onDoubleTap")
-                    if (mRectCanvas.left > 0 || mRectCanvas.right < nScreenWidth || mRectCanvas.top > 0 || mRectCanvas.bottom < nScreenHeight) {
-                        _setFullScreen()
-                    } else {
+                    if (nScreenWidth <= 0 || nScreenHeight <= 0) return true
+                    //显示区域不小于屏幕说明当前是铺满状态，双击归位；否则双击铺满
+                    val isFull = mRectCanvas.width() >= nScreenWidth &&
+                            mRectCanvas.height() >= nScreenHeight
+                    Liotc.d("Monitor", "onDoubleTap isFull[$isFull] rect=$mRectCanvas")
+                    if (isFull) {
                         scaleToOrigin()
+                    } else {
+                        _setFullScreen()
                     }
                     return true
                 }
@@ -226,24 +265,30 @@ class Monitor @JvmOverloads constructor(
             })
     }
 
-    /**设置充满全屏*/
+    /**设置充满全屏（按比例放大到铺满屏幕，超出部分裁剪）*/
     private fun _setFullScreen() {
 //        Liotc.d("Monitor", "_setFullScreen 1 wr=${widthRation} hr=${heightRation}")
-        if (nScreenWidth != 0 && nScreenHeight != 0) {
+        if (nScreenWidth > 0 && nScreenHeight > 0 && widthRation > 0 && heightRation > 0) {
 //            Liotc.d("Monitor", "_setFullScreen 2")
             isFullScreen = false
-            val cHeight = nScreenWidth * heightRation / widthRation
+            val cHeight = nScreenWidth.toLong() * heightRation / widthRation
             if (cHeight >= nScreenHeight) {
+                //竖屏画面（或以高为基准）：铺满宽，上下裁剪并居中
                 val ratio = cHeight * 1.0f / nScreenHeight
-                val space = (cHeight - nScreenHeight) / 2
+                val space = ((cHeight - nScreenHeight) / 2).toInt()
                 mCurrentScale = ratio
-                mRectCanvas.set(0, -space, nScreenWidth, cHeight - space)
+                mRectCanvas.set(0, -space, nScreenWidth, cHeight.toInt() - space)
             } else {
-                val cWidth = nScreenHeight * widthRation / heightRation
+                //以宽为基准：铺满高，左右裁剪并居中
+                val cWidth = (nScreenHeight.toLong() * widthRation / heightRation).toInt()
                 val ratio = cWidth * 1.0f / nScreenWidth
                 val space = (cWidth - nScreenWidth) / 2
                 mCurrentScale = ratio
                 mRectCanvas.set(-space, 0, cWidth - space, nScreenHeight)
+            }
+            //铺满所需的倍数可能超过用户设置的最大倍数，这里保底，保证铺满后仍可双指缩放
+            if (mCurrentScale > mCurrentMaxScale) {
+                mCurrentMaxScale = mCurrentScale
             }
         }
     }
@@ -259,23 +304,181 @@ class Monitor @JvmOverloads constructor(
 
     /**缩放至原始大小*/
     private fun scaleToOrigin() {
-        if (nScreenWidth != 0 && nScreenHeight != 0) {
-            val cHeight = nScreenWidth * heightRation / widthRation
-            if (cHeight >= nScreenHeight) {
-                val cWidth = nScreenHeight * widthRation / heightRation
-                val space = (nScreenWidth - cWidth) / 2
-                mRectCanvas.set(space, 0, cWidth + space, nScreenHeight)
-            } else {
-                val space = (nScreenHeight - cHeight) / 2
-                mRectCanvas.set(0, space, nScreenWidth, cHeight + space)
-            }
-            mCurrentScale = 1f
-        }
+        applyOriginRect()
     }
 
     /**设置最大缩放倍数*/
     fun setMaxZoom(max: Float) {
         mCurrentMaxScale = max
+    }
+
+    /**
+     * 设置是否保留最后一帧画面。
+     *
+     * 开启后：退出直播界面（surface 销毁 / 解绑相机）时把当前最后一帧按 camera 缓存下来，
+     * 再次进入同一 camera 的直播且尚未收到新帧时先把这帧画上去，避免黑屏；
+     * 收到新帧后自动以实时帧为准。默认关闭，不影响原有行为。
+     *
+     * 缓存只存在于进程内（内存），退出 App 后自然没有；
+     * 不同 camera（camera.uid + 通道）各自缓存，互不串用。
+     */
+    fun setKeepLastFrame(keep: Boolean) {
+        isKeepLastFrame = keep
+        Liotc.d("Monitor", "setKeepLastFrame=$keep")
+        if (!keep) clearKeepFrame()
+    }
+
+    /**清掉当前 camera 缓存的最后一帧*/
+    fun clearKeepFrame() {
+        val key = keepFrameKey
+        if (key != null) {
+            synchronized(keepFrameLock) {
+                val old = sKeepFrames.remove(key)
+                if (old != null && !old.isRecycled) {
+                    old.recycle()
+                }
+            }
+        }
+        Liotc.d("Monitor", "clearKeepFrame key=$key")
+    }
+
+    /**
+     * 开启/关闭「最近 N 秒」的 GIF 缓冲。
+     *
+     * 开启后每个实时帧按 [fps] 采样、等比缩放到长边不超过 [maxSide]，只保留最近 [seconds] 秒，
+     * 之后随时可以调 [saveRecentGif] 把这段画面导出成 GIF。默认关闭。
+     * 内存占用约为 每秒帧数 × 秒数 × 缩放后一帧大小（480px 长边约 0.5MB/帧），按需调整。
+     */
+    fun setGifRecordEnabled(
+        enable: Boolean,
+        seconds: Int = 3,
+        fps: Int = 8,
+        maxSide: Int = 480
+    ) {
+        gifBuffer?.clear()
+        gifBuffer = if (enable) {
+            GifFrameBuffer(seconds, fps, maxSide).also {
+                Liotc.d("Monitor", "setGifRecordEnabled seconds=$seconds fps=$fps maxSide=$maxSide")
+            }
+        } else {
+            null
+        }
+    }
+
+    /**GIF 缓冲当前已攒下的帧数（0 表示还没数据或未开启）*/
+    fun getGifFrameCount(): Int = gifBuffer?.size() ?: 0
+
+    /**清空 GIF 缓冲（开关状态不变）*/
+    fun clearGifFrames() {
+        gifBuffer?.clear()
+    }
+
+    /**
+     * 把缓冲里「最近 N 秒」的画面导出成 GIF 文件（同步执行，几十帧需要几百毫秒，建议在子线程调用）。
+     * 导出会取走并清空缓冲，之后继续录新的。
+     *
+     * @return 生成的 File；未开启/还没有数据/编码失败返回 null
+     */
+    fun saveRecentGif(path: String, name: String): File? {
+        val buffer = gifBuffer ?: return null
+        if (buffer.size() == 0) return null
+        val file = File(path, name)
+        val dir = File(path)
+        if (!dir.exists() && !dir.mkdirs()) {
+            Liotc.d("Monitor", "saveRecentGif mkdirs failed: $path")
+            return null
+        }
+        return try {
+            val ok = FileOutputStream(file).use { fos ->
+                BufferedOutputStream(fos).use { bos -> encodeRecentGif(bos) }
+            }
+            if (!ok) {
+                file.delete()
+                return null
+            }
+            Liotc.d("Monitor", "saveRecentGif ${file.absolutePath} ${file.length()} bytes")
+            notifyMediaStore(file, name)
+            file
+        } catch (e: Exception) {
+            Liotc.d("Monitor", "saveRecentGif error=${e.message}")
+            null
+        }
+    }
+
+    /**
+     * 同 [saveRecentGif]，但通过 MediaStore 输出并返回 Uri（方便分享/预览，Android 10+ 无需存储权限）。
+     */
+    fun saveRecentGifUri(path: String, name: String, title: String? = null): Uri? {
+        val buffer = gifBuffer ?: return null
+        if (buffer.size() == 0) return null
+        val values = ContentValues().apply {
+            put(MediaStore.Images.Media.DISPLAY_NAME, name)
+            put(MediaStore.Images.Media.MIME_TYPE, "image/gif")
+            put(MediaStore.Images.Media.TITLE, title ?: name)
+            put(MediaStore.Images.Media.RELATIVE_PATH, "$path/")
+        }
+        val uri = context.contentResolver.insert(
+            MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values
+        ) ?: return null
+        val ok = try {
+            context.contentResolver.openOutputStream(uri)?.use { os ->
+                BufferedOutputStream(os).use { bos -> encodeRecentGif(bos) }
+            } ?: false
+        } catch (e: Exception) {
+            Liotc.d("Monitor", "saveRecentGifUri error=${e.message}")
+            false
+        }
+        if (!ok) {
+            runCatching { context.contentResolver.delete(uri, null, null) }
+            return null
+        }
+        Liotc.d("Monitor", "saveRecentGifUri $uri")
+        return uri
+    }
+
+    /**把缓冲里的帧编码成 GIF 写入 [out]；取走的帧在这里统一回收*/
+    private fun encodeRecentGif(out: OutputStream): Boolean {
+        val buffer = gifBuffer ?: return false
+        val frames = buffer.takeAll()
+        if (frames.isEmpty()) return false
+        return try {
+            val encoder = GifEncoder(buffer.frameIntervalMs.toInt())
+            var ok = encoder.start(out, frames[0].width, frames[0].height)
+            if (ok) {
+                frames.forEach { encoder.addFrame(it) }
+                encoder.finish()
+            }
+            Liotc.d("Monitor", "encodeRecentGif frames=${frames.size} ok=$ok")
+            ok
+        } catch (e: Exception) {
+            Liotc.d("Monitor", "encodeRecentGif error=${e.message}")
+            false
+        } finally {
+            frames.forEach { if (!it.isRecycled) it.recycle() }
+        }
+    }
+
+    /**Q 以下把文件插入媒体库，Q 以上按分区写入（与拍照保存保持一致）*/
+    private fun notifyMediaStore(file: File, name: String) {
+        val resolver = context.contentResolver
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            val values = ContentValues().apply {
+                put(MediaStore.Images.Media.DATA, file.absolutePath)
+                put(MediaStore.Images.Media.MIME_TYPE, "image/gif")
+            }
+            resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+            context.sendBroadcast(Intent(Intent.ACTION_MEDIA_SCANNER_SCAN_FILE).apply {
+                data = Uri.fromFile(file)
+            })
+        } else {
+            val values = ContentValues().apply {
+                put(MediaStore.Images.Media.DISPLAY_NAME, name)
+                put(MediaStore.Images.Media.MIME_TYPE, "image/gif")
+                put(MediaStore.Images.Media.TITLE, name)
+                put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/")
+            }
+            resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+        }
     }
 
     /**绑定Camera*/
@@ -286,6 +489,12 @@ class Monitor @JvmOverloads constructor(
         mMonitorThread?.stopThread()
         mMonitorThread = null
         mCamera = camera
+        //缓存跟随 camera：切设备/通道时重新绑定键，上一台设备的帧不会算到新设备头上
+        val newKeepFrameKey = keepFrameKeyOf(camera, avChannel)
+        if (newKeepFrameKey != keepFrameKey) {
+            isKeepFrameDirty = false
+        }
+        keepFrameKey = newKeepFrameKey
         mCamera?.registerSessionChannelCallback(this)
         mCamera?.registerIOCallback(this)
         mCamera?.registerFrameCallback(this)
@@ -324,12 +533,157 @@ class Monitor @JvmOverloads constructor(
     }
 
     /**
-     * 设置宽高比例
+     * 设置宽高比例（仅在 [setUseFrameRatio] 关闭时生效）
      */
     fun setWidthHeightRation(widthRation: Int, heightRation: Int) {
+        if (widthRation <= 0 || heightRation <= 0) return
+        manuallyWidthRation = widthRation
+        manuallyHeightRation = heightRation
+        if (useFrameRatio) return
         this.widthRation = widthRation
         this.heightRation = heightRation
 //        Liotc.d("Monitor", "setWidthHeightRation wr=${this.widthRation} hr=${this.heightRation}")
+        relayoutVideoRect()
+    }
+
+    /**
+     * 是否使用视频帧(bitmap)的宽高比显示，默认关闭。
+     * 开启后首次收到帧（以及切分辨率时）以帧的真实宽高比显示，横屏/竖屏都按比例居中，不拉伸画面；
+     * 关闭后恢复使用 [setWidthHeightRation] 设置的比例（默认 16:9）。
+     */
+    fun setUseFrameRatio(use: Boolean) {
+        if (useFrameRatio == use) return
+        useFrameRatio = use
+        if (use) {
+            //已经有帧的情况下立即生效，不必等到下一帧或切分辨率
+            updateRatio(mBitmapWidth, mBitmapHeight)
+        } else {
+            widthRation = manuallyWidthRation
+            heightRation = manuallyHeightRation
+        }
+        Liotc.d("Monitor", "setUseFrameRatio [$use] wr=$widthRation hr=$heightRation")
+        relayoutVideoRect()
+    }
+
+    /**
+     * 比例变化后按新比例重算显示区域，并保持当前的铺满/原始显示状态。
+     */
+    private fun relayoutVideoRect() {
+        synchronized(this) {
+            if (nScreenWidth <= 0 || nScreenHeight <= 0) return
+            val wasFullScreen = mRectCanvas.left <= 0 && mRectCanvas.top <= 0 &&
+                    mRectCanvas.right >= nScreenWidth && mRectCanvas.bottom >= nScreenHeight
+            applyOriginRect()
+            //保持铺满状态，或应用宿主调用 setFullScreen() 后待生效的铺满
+            if (wasFullScreen || isFullScreen) {
+                _setFullScreen()
+            }
+        }
+    }
+
+    /**
+     * 根据视频帧宽高更新显示比例。
+     * 首次收到帧以及视频分辨率变化时调用，保证按真实画面宽高比显示（横屏、竖屏都适用）。
+     * [useFrameRatio] 关闭时不做处理，继续使用手动设置的比例。
+     * @return 显示比例是否发生变化
+     */
+    private fun updateRatio(w: Int, h: Int): Boolean {
+        if (!useFrameRatio) return false
+        if (w <= 0 || h <= 0) return false
+        val g = gcd(w, h)
+        val newWidthRation = w / g
+        val newHeightRation = h / g
+        if (newWidthRation == widthRation && newHeightRation == heightRation) {
+            return false
+        }
+        widthRation = newWidthRation
+        heightRation = newHeightRation
+        Liotc.d(
+            "Monitor",
+            "updateRatioFromFrame [${w}x${h}] -> [${widthRation}:${heightRation}]"
+        )
+        return true
+    }
+
+    private fun gcd(a: Int, b: Int): Int {
+        var x = abs(a)
+        var y = abs(b)
+        while (y != 0) {
+            val t = x % y
+            x = y
+            y = t
+        }
+        return if (x == 0) 1 else x
+    }
+
+    /**
+     * 按真实宽高比居中计算原始显示区域，并记录缩放复位基准(vLeft/vTop/vRight/vBottom)。
+     * 画面比屏幕"矮"时以宽度为基准、上下留黑边；画面比屏幕"窄"（如竖屏）时以高度为基准、左右留黑边。
+     */
+    private fun applyOriginRect() {
+        if (nScreenWidth <= 0 || nScreenHeight <= 0 || widthRation <= 0 || heightRation <= 0) {
+            return
+        }
+        val cHeight = nScreenWidth.toLong() * heightRation / widthRation
+        if (cHeight >= nScreenHeight) {
+            //高度超出，则以高度为基准并左右居中
+            val cWidth = (nScreenHeight.toLong() * widthRation / heightRation).toInt()
+            val space = (nScreenWidth - cWidth) / 2
+            mRectCanvas.set(space, 0, cWidth + space, nScreenHeight)
+        } else {
+            //以宽度为基准并上下居中
+            val height = cHeight.toInt()
+            val space = (nScreenHeight - height) / 2
+            mRectCanvas.set(0, space, nScreenWidth, height + space)
+        }
+
+        vLeft = mRectCanvas.left
+        vTop = mRectCanvas.top
+        vRight = mRectCanvas.right
+        vBottom = mRectCanvas.bottom
+
+        mCurrentScale = 1f
+    }
+
+    /**横向可滑动的最小 left：铺满屏幕时限制在屏幕内，未铺满时限制在原始显示区域内*/
+    private fun minLeftOf(rect: Rect): Int =
+        if (rect.width() >= nScreenWidth) nScreenWidth - rect.width() else vRight - rect.width()
+
+    /**横向可滑动的最大 left*/
+    private fun maxLeftOf(rect: Rect): Int =
+        if (rect.width() >= nScreenWidth) 0 else vLeft
+
+    /**纵向可滑动的最小 top*/
+    private fun minTopOf(rect: Rect): Int =
+        if (rect.height() >= nScreenHeight) nScreenHeight - rect.height() else vBottom - rect.height()
+
+    /**纵向可滑动的最大 top*/
+    private fun maxTopOf(rect: Rect): Int =
+        if (rect.height() >= nScreenHeight) 0 else vTop
+
+    /**
+     * 约束显示区域：不能移出屏幕；画面小于屏幕时不允许滑动，也就是黑边区域不能拖动。
+     */
+    private fun clampRectInBounds(rect: Rect) {
+        if (nScreenWidth <= 0 || nScreenHeight <= 0) return
+        //注意：这里必须用 rect 自身的宽高，不能用 View 的 width/height（那会把显示区域强行改成控件大小）
+        val width = rect.width()
+        val height = rect.height()
+        if (width <= 0 || height <= 0) return
+
+        val minLeft = minLeftOf(rect)
+        val maxLeft = maxLeftOf(rect)
+        val minTop = minTopOf(rect)
+        val maxTop = maxTopOf(rect)
+
+        var left = rect.left
+        var top = rect.top
+        if (left < minLeft) left = minLeft
+        if (left > maxLeft) left = maxLeft
+        if (top < minTop) top = minTop
+        if (top > maxTop) top = maxTop
+
+        rect.set(left, top, left + width, top + height)
     }
 
     /**
@@ -515,27 +869,37 @@ class Monitor @JvmOverloads constructor(
                         if (!isThreadRunning()) {
                             break
                         }
-                        if (mLastFrame != null && mLastFrame?.isRecycled == false && !isChangeVideoQuality) {
+                        //优先画实时帧；刚进入直播还没有流时，若开启了保留最后一帧就把缓存帧画上去
+                        val drawFrame = if (mLastFrame != null && mLastFrame?.isRecycled == false) {
+                            mLastFrame
+                        } else {
+                            keepFrameToDraw()
+                        }
+                        //还没有实时帧时，用缓存帧的尺寸先修正显示比例，避免缓存帧被拉伸
+                        if (drawFrame != null && drawFrame !== mLastFrame && mBitmapWidth == 0) {
+                            if (updateRatio(drawFrame.width, drawFrame.height)) {
+                                relayoutVideoRect()
+                            }
+                        }
+                        if (drawFrame != null && !isChangeVideoQuality) {
                             this@Monitor.mSurHolder?.let { surfaceHolder ->
                                 synchronized(surfaceHolder) {
                                     try {
                                         videoCanvas = mSurHolder?.lockCanvas()
                                         videoCanvas?.let { canvas ->
 
-                                            mLastFrame?.let { bitmap ->
-//                                                Liotc.d(
-//                                                    "Monitor",
-//                                                    "drawBitmap width=${bitmap.width} height=${bitmap.height}"
-//                                                )
-                                                if (isThreadRunning() && !bitmap.isRecycled) {
-                                                    canvas.drawColor(Color.BLACK)
-                                                    canvas.drawBitmap(
-                                                        bitmap,
-                                                        null,
-                                                        mRectCanvas,
-                                                        mPaint
-                                                    )
-                                                }
+//                                            Liotc.d(
+//                                                "Monitor",
+//                                                "drawBitmap width=${drawFrame.width} height=${drawFrame.height}"
+//                                            )
+                                            if (isThreadRunning() && !drawFrame.isRecycled) {
+                                                canvas.drawColor(Color.BLACK)
+                                                canvas.drawBitmap(
+                                                    drawFrame,
+                                                    null,
+                                                    mRectCanvas,
+                                                    mPaint
+                                                )
                                             }
                                         }
                                     } catch (e: Exception) {
@@ -608,6 +972,10 @@ class Monitor @JvmOverloads constructor(
             mMonitorThread?.join()
         }
         mMonitorThread = null
+        //开启了保留最后一帧：先拷一份到缓存，再归还复用池
+        keepCurrentFrame()
+        //GIF 缓冲随直播结束释放，避免长时间持有位图
+        gifBuffer?.clear()
         // 归还最后一帧到复用池,避免 Bitmap 内存泄漏
         FrameBitmapPool.recycle(mLastFrame)
         mLastFrame = null
@@ -631,125 +999,151 @@ class Monitor @JvmOverloads constructor(
     private fun recycleAndReplaceFrame(bmp: Bitmap?) {
         val old = mLastFrame
         mLastFrame = bmp
+        if (bmp != null) {
+            //收到新帧，缓存需要刷新
+            isKeepFrameDirty = true
+        }
         if (old != null && old !== bmp) {
             // 归还复用池（不要 recycle）：解码线程会直接复用这块像素内存
             FrameBitmapPool.recycle(old)
         }
     }
 
+    /**
+     * 把当前最后一帧拷进缓存，供下次进入同一 camera 的直播时先显示。
+     * mLastFrame 来自复用池，像素会被解码线程复用，所以必须 copy 一份独立的 Bitmap。
+     */
+    private fun keepCurrentFrame() {
+        if (!isKeepLastFrame || !isKeepFrameDirty) return
+        val key = keepFrameKey
+        if (key == null) {
+            Liotc.d("Monitor", "keepCurrentFrame skip: no camera")
+            return
+        }
+        val holder = mSurHolder
+        val frame = if (holder != null) synchronized(holder) { mLastFrame } else mLastFrame
+        if (frame == null || frame.isRecycled) return
+        val copy = runCatching { frame.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull()
+        if (copy == null) {
+            Liotc.d("Monitor", "keepCurrentFrame copy failed")
+            return
+        }
+        isKeepFrameDirty = false
+        synchronized(keepFrameLock) {
+            val old = sKeepFrames.put(key, copy)
+            if (old != null && old !== copy && !old.isRecycled) {
+                old.recycle()
+            }
+            //超出上限时淘汰最久未用的，避免缓存的画面长期占内存
+            while (sKeepFrames.size > MAX_KEEP_FRAMES) {
+                val iterator = sKeepFrames.entries.iterator()
+                if (!iterator.hasNext()) break
+                val evicted = iterator.next().value
+                iterator.remove()
+                if (!evicted.isRecycled) evicted.recycle()
+            }
+        }
+        Liotc.d("Monitor", "keepCurrentFrame key=$key ${copy.width}x${copy.height}")
+    }
+
+    /**没有实时帧时用于绘制的缓存帧（按当前 camera 取），未开启保留开关时返回 null*/
+    private fun keepFrameToDraw(): Bitmap? {
+        if (!isKeepLastFrame) return null
+        val key = keepFrameKey ?: return null
+        return synchronized(keepFrameLock) {
+            sKeepFrames[key]?.takeIf { !it.isRecycled }
+        }
+    }
+
+
+    /**
+     * 画面是否已放大（即可以拖动）。
+     * 用显示区域与原始区域的尺寸比较，避免依赖可能被夹取过的 mCurrentScale。
+     */
+    private fun isVideoCanMove(): Boolean {
+        val originWidth = vRight - vLeft
+        val originHeight = vBottom - vTop
+        if (originWidth <= 0 || originHeight <= 0) return false
+        return mRectCanvas.width() > originWidth || mRectCanvas.height() > originHeight
+    }
+
+    /**
+     * 控制父布局是否拦截触摸事件。
+     * - 画面放大/缩放且还能继续滑动时禁止父布局拦截，否则 ViewPager、ScrollView 等会先一步拦截，
+     *   导致画面拖动失效、与父布局滑动冲突；
+     * - 画面滑到边缘后恢复父布局拦截，把手势交还给父布局继续滑动；
+     * - 画面未放大时直接把手势交给父布局。
+     */
+    private fun disallowParentIntercept(disallow: Boolean) {
+        parent?.requestDisallowInterceptTouchEvent(disallow)
+    }
 
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(event: MotionEvent?): Boolean {
-        Liotc.d("Monitor", "motion event action [${event?.action}]")
-        event?.let { _event ->
-            when ((_event.action) and MotionEvent.ACTION_MASK) {
-                MotionEvent.ACTION_DOWN -> {
-                    mDownTime = System.currentTimeMillis()
-                    if (mRectCanvas.left != vLeft || mRectCanvas.top != vTop
-                        || mRectCanvas.right != vRight || mRectCanvas.bottom != vBottom
-                    ) {
-                        mPinchedMode = DRAG
-                    }
+        val evt = event ?: return true
+        Liotc.d("Monitor", "motion event action [${evt.action}]")
+        when (evt.action and MotionEvent.ACTION_MASK) {
+            MotionEvent.ACTION_DOWN -> {
+                mDownTime = System.currentTimeMillis()
+                //画面已放大时自己处理滑动并独占手势，未放大时交给父布局
+                val canMove = isVideoCanMove()
+                mPinchedMode = if (canMove) DRAG else NONE
+                disallowParentIntercept(canMove)
 
-                    mStartPoint.set(_event.x, _event.y)
-                    mStartClickPoint.set(_event.x, _event.y)
+                mStartPoint.set(evt.x, evt.y)
+                mStartClickPoint.set(evt.x, evt.y)
+            }
 
-                }
-
-                MotionEvent.ACTION_POINTER_DOWN -> {
-                    val dist = spacing(_event)
-                    if (dist > 10f) {
-                        mPinchedMode = ZOOM
-                        mOrigDist = dist
-                    }
-                }
-
-                MotionEvent.ACTION_MOVE -> {
-                    if (mPinchedMode == ZOOM) {
-                        val result = scaleVideo(_event)
-                        if (result) {
-                            return true
-                        }
-                    } else if (mPinchedMode == DRAG) {
-                        val result = moveVideo(_event)
-                        if (result) {
-                            return true
-                        }
-                    }
-                }
-
-                MotionEvent.ACTION_UP,
-                MotionEvent.ACTION_POINTER_UP -> {
-                    if (mCurrentScale == 1f) {
-                        mPinchedMode = NONE
-                    }
-                    //点击事件
-//                    if (_event.action == MotionEvent.ACTION_UP && System.currentTimeMillis() - mDownTime < 100) {
-//                        mOnClickListener?.onClick(this)
-//                    }
-
-                    if (nScreenWidth != 0 && nScreenHeight != 0) {
-                        val cHeight = nScreenWidth * heightRation / widthRation
-                        var left = mRectCanvas.left
-                        var top = mRectCanvas.top
-                        var right = mRectCanvas.right
-                        var bottom = mRectCanvas.bottom
-
-                        val sWidth = mRectCanvas.width()
-                        val sHeight = mRectCanvas.height()
-                        if (cHeight >= nScreenHeight) {
-                            //以高为基准
-                            if (top > 0) {
-                                top = 0
-                                bottom = sHeight
-                            }
-
-                            if (bottom < nScreenHeight) {
-                                top = nScreenHeight - sHeight
-                                bottom = nScreenHeight
-
-                            }
-
-                            if (left > vLeft) {
-                                left = vLeft
-                                right = vLeft + sWidth
-                            }
-
-                            if (right < vRight) {
-                                right = vRight
-                                left = vRight - sWidth
-                            }
-                            mRectCanvas.set(left, top, right, bottom)
-
-                        } else {
-                            //以宽为基准
-                            if (left > 0) {
-                                left = 0
-                                right = left + sWidth
-                            }
-                            if (right < nScreenWidth) {
-                                right = nScreenWidth
-                                left = nScreenWidth - left
-                            }
-
-                            if (top > vTop) {
-                                top = vTop
-                                bottom = vTop + sHeight
-                            }
-                            if (bottom < vBottom) {
-                                bottom = vBottom
-                                top = vBottom - sHeight
-                            }
-                            mRectCanvas.set(left, top, right, bottom)
-                        }
-                    }
-
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                val dist = spacing(evt)
+                if (dist > mTouchSlop) {
+                    mPinchedMode = ZOOM
+                    mOrigDist = dist
+                    //双指缩放由画面处理，父布局不拦截
+                    disallowParentIntercept(true)
                 }
             }
+
+            MotionEvent.ACTION_MOVE -> {
+                //注意：这里不要 return，否则会跳过 mGestureDetector，导致双击/单击/onFling 丢失事件
+                if (mPinchedMode == ZOOM) {
+                    scaleVideo(evt)
+                } else if (mPinchedMode == DRAG) {
+                    moveVideo(evt)
+                }
+            }
+
+            MotionEvent.ACTION_POINTER_UP -> {
+                //双指松开一指后转为拖动，避免剩余手指继续触发缩放
+                if (evt.pointerCount - 1 == 1) {
+                    mOrigDist = 0f
+                    if (isVideoCanMove()) {
+                        mPinchedMode = DRAG
+                        val remainIndex = if (evt.actionIndex == 0) 1 else 0
+                        mStartPoint.set(evt.getX(remainIndex), evt.getY(remainIndex))
+                    } else {
+                        mPinchedMode = NONE
+                    }
+                }
+            }
+
+            MotionEvent.ACTION_UP -> {
+                mPinchedMode = NONE
+                mOrigDist = 0f
+                //手指抬起后把画面约束回合法范围：铺满时不留白边，未铺满时不允许移出原位
+                clampRectInBounds(mRectCanvas)
+                //手势结束，恢复父布局拦截
+                disallowParentIntercept(false)
+            }
+
+            MotionEvent.ACTION_CANCEL -> {
+                mPinchedMode = NONE
+                mOrigDist = 0f
+                clampRectInBounds(mRectCanvas)
+                disallowParentIntercept(false)
+            }
         }
-        event?.let { evt ->
-            mGestureDetector?.onTouchEvent(evt)
-        }
+        mGestureDetector?.onTouchEvent(evt)
         return true
     }
 
@@ -765,48 +1159,47 @@ class Monitor @JvmOverloads constructor(
     }
 
 
-    /**滑动视频*/
+    /**
+     * 当前画面在主滑动方向上是否还能继续滑动。
+     * 已经滑到边缘（再滑就出界）时返回 false，此时应把手势交还给父布局。
+     */
+    private fun canPan(offsetX: Int, offsetY: Int): Boolean {
+        if (offsetX == 0 && offsetY == 0) return true
+        val rect = mRectCanvas
+        return if (abs(offsetX) >= abs(offsetY)) {
+            //以横向滑动为主
+            if (offsetX > 0) rect.left < maxLeftOf(rect) else rect.left > minLeftOf(rect)
+        } else {
+            //以纵向滑动为主
+            if (offsetY > 0) rect.top < maxTopOf(rect) else rect.top > minTopOf(rect)
+        }
+    }
+
+    /**滑动视频，返回 true 表示本事件已被消费*/
     private fun moveVideo(event: MotionEvent): Boolean {
         if (System.currentTimeMillis() - mLastZoomTime < 33) {
             return true
         }
         mCurrentPoint.set(event.x, event.y)
 
-        val offsetX = mCurrentPoint.x - mStartPoint.x
-        val offsetY = mCurrentPoint.y - mStartPoint.y
+        val offsetX = (mCurrentPoint.x - mStartPoint.x).toInt()
+        val offsetY = (mCurrentPoint.y - mStartPoint.y).toInt()
 
         mStartPoint.set(mCurrentPoint.x, mCurrentPoint.y)
 
+        //已滑到画面边缘：不再移动画面，恢复父布局拦截，把后续滑动交给父布局处理
+        if (!canPan(offsetX, offsetY)) {
+            disallowParentIntercept(false)
+            return false
+        }
+        //还能滑动，保持独占手势，避免父布局中途抢走
+        disallowParentIntercept(true)
+
         mMoveRect.set(mRectCanvas)
-        mMoveRect.offset(offsetX.toInt(), offsetY.toInt())
-
-        val width = mMoveRect.width()
-        val height = mMoveRect.height()
-
-        var left = mMoveRect.left
-        var top = mMoveRect.top
-        var right = mMoveRect.right
-        var bottom = mMoveRect.bottom
-        if (left > vLeft) {
-            left = vLeft
-            right = vLeft + width
-        }
-
-        if (top > vTop) {
-            top = vTop
-            bottom = vTop + height
-        }
-
-        if (right < vRight) {
-            right = vRight
-            left = right - width
-        }
-
-        if (bottom < vBottom) {
-            bottom = vBottom
-            top = bottom - height
-        }
-        mRectCanvas.set(left, top, right, bottom)
+        mMoveRect.offset(offsetX, offsetY)
+        //横屏/竖屏统一按"不超出屏幕且覆盖原始显示区域"约束
+        clampRectInBounds(mMoveRect)
+        mRectCanvas.set(mMoveRect)
 
         return false
     }
@@ -838,16 +1231,18 @@ class Monitor @JvmOverloads constructor(
         val origWidth = vRight - vLeft
         val origHeight = vBottom - vTop
 
-        val maxWidth = origWidth * mCurrentMaxScale.toInt()
-        val maxHeight = origHeight * mCurrentMaxScale.toInt()
+        val maxWidth = (origWidth * mCurrentMaxScale).toInt()
+        val maxHeight = (origHeight * mCurrentMaxScale).toInt()
 
         val scaleWidth = (origWidth * mCurrentScale).toInt()
         val scaleHeight = (origHeight * mCurrentScale).toInt()
 
-        var l =
-            ((mRectMonitor.width() / 2) - ((mRectMonitor.width() / 2 - mRectCanvas.left) * scale)).toInt()
-        var t =
-            ((mRectMonitor.height() / 2) - ((mRectMonitor.height() / 2 - mRectCanvas.top) * scale)).toInt()
+        //以视图中心为锚点缩放（原始画面按比例居中，中心与视图中心重合）
+        val centerX = if (nScreenWidth > 0) nScreenWidth / 2 else mRectMonitor.width() / 2
+        val centerY = if (nScreenHeight > 0) nScreenHeight / 2 else mRectMonitor.height() / 2
+
+        var l = (centerX - (centerX - mRectCanvas.left) * scale).toInt()
+        var t = (centerY - (centerY - mRectCanvas.top) * scale).toInt()
 
         var r = l + scaleWidth
         var b = t + scaleHeight
@@ -887,23 +1282,8 @@ class Monitor @JvmOverloads constructor(
             nScreenHeight = measuredHeight
             mRectMonitor.set(0, 0, width, height)
 
-            val cHeight = nScreenWidth * heightRation / widthRation
-            if (cHeight > nScreenHeight) {
-                //如果正常的高度 大于设置的高度,则以高度为基准,并且居中处理
-                val cWidth = nScreenHeight * widthRation / heightRation
-                val space = (nScreenWidth - cWidth) / 2
-                mRectCanvas.set(space, 0, cWidth + space, nScreenHeight)
-            } else {
-                val space = (nScreenHeight - cHeight) / 2
-                mRectCanvas.set(0, space, nScreenWidth, cHeight + space)
-            }
-
-            vLeft = mRectCanvas.left
-            vTop = mRectCanvas.top
-            vRight = mRectCanvas.right
-            vBottom = mRectCanvas.bottom
-
-            mCurrentScale = 1f
+            //按当前显示比例（可能是首帧给出的竖屏比例）居中计算显示区域
+            applyOriginRect()
 
             Liotc.d("Monitor", "_setFullScreen surfaceChanged[$isFullScreen]")
 
@@ -922,6 +1302,8 @@ class Monitor @JvmOverloads constructor(
         Liotc.d("Monitor", "surfaceDestroyed 1")
         surfaceIsDestroy = true
         canDraw = false
+        //开启了保留最后一帧：销毁前把这一帧拷进缓存，供下次进入直播时先显示
+        keepCurrentFrame()
         isRunning = false
         mMonitorThread?.stopThread()
     }
@@ -950,8 +1332,12 @@ class Monitor @JvmOverloads constructor(
 
             nScreenWidth = measuredWidth
             nScreenHeight = measuredHeight
+
+            //视频分辨率是否变化（首次收到帧时 mBitmapWidth/mBitmapHeight 为 0，不参与判断）
+            val isFrameSizeChanged = (bmp?.width ?: 0) > 0 && (bmp?.height ?: 0) > 0 &&
+                    (mBitmapWidth != bmp?.width || mBitmapHeight != bmp?.height)
             if (mBitmapWidth != 0 && mBitmapHeight != 0) {
-                isChangeVideoQuality = mBitmapWidth != bmp?.width || mBitmapHeight != bmp?.height
+                isChangeVideoQuality = isFrameSizeChanged
                 if (isChangeVideoQuality) {
                     //视频大小不同，说明切换了分辨率，这时候请求当前分辨率
                     getMonitorVideoQuality()
@@ -961,41 +1347,19 @@ class Monitor @JvmOverloads constructor(
             mBitmapHeight = bmp?.height ?: 0
 
             swapFrame(bmp)
+            //GIF 录制：把新帧按间隔采样存进环形缓冲（内部自己缩放/拷贝，不持有原帧）
+            gifBuffer?.offer(bmp)
 
-
-            if ((bmp?.width ?: 0) > 0 && (bmp?.height
-                    ?: 0) > 0 && (nScreenHeight != mCurVideoHeight || nScreenWidth != mCurVideoWidth)
-            ) {
-//                Liotc.d(
-//                    "Monitor",
-//                    "screen[${nScreenWidth},${nScreenHeight}],video[${mCurVideoWidth},${mCurVideoHeight}]"
-//                )
-
-
+            val isScreenChanged = nScreenHeight != mCurVideoHeight || nScreenWidth != mCurVideoWidth
+            if (isFrameSizeChanged || isScreenChanged) {
                 mCurVideoWidth = nScreenWidth
                 mCurVideoHeight = nScreenHeight
 
-                val cHeight = nScreenWidth * heightRation / widthRation
-                if (cHeight > nScreenHeight) {
-                    //如果正常的高度 大于设置的高度,则以高度为基准,并且居中处理
-                    val cWidth = nScreenHeight * widthRation / heightRation
-                    val space = (nScreenWidth - cWidth) / 2
-                    mRectCanvas.set(space, 0, cWidth + space, nScreenHeight)
-                } else {
-                    val space = (nScreenHeight - cHeight) / 2
-                    mRectCanvas.set(0, space, nScreenWidth, cHeight + space)
-                }
-
-                vLeft = mRectCanvas.left
-                vTop = mRectCanvas.top
-                vRight = mRectCanvas.right
-                vBottom = mRectCanvas.bottom
-
-                mCurrentScale = 1f
-//                Liotc.d("Monitor", "_setFullScreen receiveFrameData[$isFullScreen]")
-            }
-
-            if (isFullScreen) {
+                //首次收到帧或分辨率变化时确定显示比例：开启 useFrameRatio 时取帧的真实宽高比（横屏/竖屏），
+                //否则沿用 setWidthHeightRation 设置的比例；随后按新比例重新布局并保持当前显示状态
+                updateRatio(bmp?.width ?: 0, bmp?.height ?: 0)
+                relayoutVideoRect()
+            } else if (isFullScreen) {
                 _setFullScreen()
             }
         }
@@ -1289,6 +1653,46 @@ class Monitor @JvmOverloads constructor(
                     audioManager.unregisterAudioDeviceCallback(receiver.audioDeviceCallback)
                 }
             }
+        }
+    }
+
+    companion object {
+        /**最多同时缓存几路 camera 的画面，超出按最久未用淘汰*/
+        private const val MAX_KEEP_FRAMES = 6
+
+        /**
+         * 按 camera 分桶缓存的最后一帧：key = camera.uid + 通道。
+         *
+         * 只存在于进程内存，所以「退出 App 再进入」时自然没有缓存；
+         * 同一 App 内退出直播界面再进入同一 camera 时，可以先把上次的画面画上去。
+         * accessOrder = true 即 LRU：先淘汰最久没被绘制过的那路画面。
+         * Bitmap 不持有 Context，不会造成内存泄漏。
+         */
+        private val sKeepFrames =
+            LinkedHashMap<String, Bitmap>(MAX_KEEP_FRAMES, 0.75f, true)
+
+        /**保护 [sKeepFrames] 的读写与回收*/
+        private val keepFrameLock = Any()
+
+        /**缓存键：同一 camera 的不同通道画面不同，需要分开缓存*/
+        private fun keepFrameKeyOf(camera: Camera?, avChannel: Int): String? {
+            val uid = camera?.uid
+            if (uid.isNullOrEmpty()) return null
+            return "$uid#$avChannel"
+        }
+
+        /**清掉所有 camera 的缓存帧（例如退出 App / 切换账号时主动释放内存）*/
+        @JvmStatic
+        fun clearAllKeepFrames() {
+            synchronized(keepFrameLock) {
+                val iterator = sKeepFrames.values.iterator()
+                while (iterator.hasNext()) {
+                    val bitmap = iterator.next()
+                    if (!bitmap.isRecycled) bitmap.recycle()
+                }
+                sKeepFrames.clear()
+            }
+            Liotc.d("Monitor", "clearAllKeepFrames")
         }
     }
 
