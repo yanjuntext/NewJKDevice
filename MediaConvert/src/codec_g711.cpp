@@ -15,6 +15,11 @@ constexpr int SIGN_BIT = 0x80;
 constexpr int QUANT_MASK = 0x0f;
 constexpr int SEG_SHIFT = 4;
 constexpr int SEG_MASK = 0x70;
+constexpr int BIAS = 0x84;
+
+// A-law / u-law 分段端点表（Sun g711.c 参考实现）
+const int16_t kSegEndALaw[8] = {0x1F, 0x3F, 0x7F, 0xFF, 0x1FF, 0x3FF, 0x7FF, 0xFFF};
+const int16_t kSegEndULaw[8] = {0x3F, 0x7F, 0xFF, 0x1FF, 0x3FF, 0x7FF, 0xFFF, 0x1FFF};
 
 inline int16_t search(int val, const int16_t* table, int size) {
     for (int i = 0; i < size; ++i) {
@@ -24,27 +29,22 @@ inline int16_t search(int val, const int16_t* table, int size) {
 }
 
 // ---- A-law ----
+// 16bit signed PCM -> 8bit A-law（标准 ITU-T G.711 / Sun 参考实现）
 inline int linear2alaw(int pcm_val) {
-    int mask = (pcm_val >> 8) & 0x80 ? 0x80 : 0x00;
-    pcm_val = pcm_val >> 8;
-    if (mask) pcm_val = -pcm_val;
-    if (pcm_val > 0x7f) pcm_val = 0x7f;
+    const int mask = (pcm_val >= 0) ? 0xD5 : 0x55;
+    pcm_val >>= 3;  // 16bit -> 13bit
+    if (pcm_val < 0) pcm_val = -pcm_val - 1;
 
-    if (pcm_val >= 0) {
-        static const int seg_end[8] = {0x1F, 0x3F, 0x7F, 0xFF, 0x1FF, 0x3FF, 0x7FF, 0xFFF};
-        static const int seg_aend[8] = {0x1F, 0x3F, 0x7F, 0xFF, 0x1FF, 0x3FF, 0x7FF, 0xFFF};
-        int seg = (pcm_val > 0) ? 1 : 0;
-        for (; seg < 8 && pcm_val > seg_aend[seg]; ++seg) {}
-        if (seg >= 8) return 0x7F ^ mask;
-        int aval = seg << SEG_SHIFT;
-        if (seg < 2) {
-            aval |= (pcm_val >> 4) & QUANT_MASK;
-        } else {
-            aval |= (pcm_val >> (seg + 3)) & QUANT_MASK;
-        }
-        return (aval ^ mask) & 0xFF;
+    const int seg = search(pcm_val, kSegEndALaw, 8);
+    if (seg >= 8) return 0x7F ^ mask;  // 超范围，取最大值
+
+    int aval = seg << SEG_SHIFT;
+    if (seg < 2) {
+        aval |= (pcm_val >> 1) & QUANT_MASK;
+    } else {
+        aval |= (pcm_val >> seg) & QUANT_MASK;
     }
-    return 0;
+    return (aval ^ mask) & 0xFF;
 }
 
 inline int alaw2linear(int a_val) {
@@ -60,32 +60,28 @@ inline int alaw2linear(int a_val) {
 }
 
 // ---- u-law ----
+// 16bit signed PCM -> 8bit u-law（标准 ITU-T G.711 / Sun 参考实现，可与 ulaw2linear 正确互转）
 inline int linear2ulaw(int pcm_val) {
-    static const int exp_lut[256] = {
-        0,0,1,1,2,2,2,2,3,3,3,3,3,3,3,3,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,
-        5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,
-        6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,
-        6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,
-        7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,
-        7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,
-        7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,
-        7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7};
-    const int sign = (pcm_val >> 8) & 0x80;
-    if (sign) pcm_val = -pcm_val;
-    if (pcm_val > 0x7fff) pcm_val = 0x7fff;
-    const int exponent = exp_lut[(pcm_val >> 7) & 0xFF];
-    int mantissa = (pcm_val >> (exponent + 3)) & 0x0F;
-    const int ulaw = ~(sign | (exponent << 4) | mantissa);
-    return ulaw & 0xFF;
+    static constexpr int CLIP = 8159;
+    pcm_val >>= 2;  // 16bit -> 14bit
+    const int mask = (pcm_val < 0) ? 0x7F : 0xFF;
+    if (pcm_val < 0) pcm_val = -pcm_val;
+    if (pcm_val > CLIP) pcm_val = CLIP;
+    pcm_val += (BIAS >> 2);  // +33
+
+    const int seg = search(pcm_val, kSegEndULaw, 8);
+    if (seg >= 8) return 0x7F ^ mask;  // 超范围，取最大值
+
+    const int uval = (seg << SEG_SHIFT) | ((pcm_val >> (seg + 1)) & QUANT_MASK);
+    return (uval ^ mask) & 0xFF;
 }
 
 inline int ulaw2linear(int u_val) {
-    static const int exp_lut[8] = {0, 132, 396, 924, 1980, 4092, 8316, 16764};
     u_val = ~u_val;
-    const int t = ((u_val & QUANT_MASK) << 3) + 0x84;
+    const int t = ((u_val & QUANT_MASK) << 3) + BIAS;
     const int seg = (u_val & SEG_MASK) >> SEG_SHIFT;
     const int value = t << seg;
-    return (u_val & SIGN_BIT) ? (0x84 - value) : (value - 0x84);
+    return (u_val & SIGN_BIT) ? (BIAS - value) : (value - BIAS);
 }
 
 // 8bit unsigned PCM -> 16bit signed
@@ -125,7 +121,9 @@ public:
     int decode(const uint8_t* in, int inSize, uint8_t* out, int outCap) override {
         if (!in || !out || inSize <= 0) return 0;
         const int samples = inSize;
-        if (samples * 2 > outCap) return 0;
+        // 每采样输出 16bit（2 字节）或 8bit（1 字节），按采样格式校验缓冲
+        const int outBytes = (cfg_.sampleFmt == SAMPLE_FMT_16) ? samples * 2 : samples;
+        if (outBytes > outCap) return 0;
 
         for (int i = 0; i < samples; ++i) {
             const int pcm = aLaw_ ? alaw2linear(in[i]) : ulaw2linear(in[i]);

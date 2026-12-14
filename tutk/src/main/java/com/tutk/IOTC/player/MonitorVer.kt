@@ -336,6 +336,7 @@ class MonitorVer @JvmOverloads constructor(
      *
      * 缓存只存在于进程内（内存），退出 App 后自然没有；
      * 不同 camera（camera.uid + 通道）各自缓存，互不串用。
+     * 每帧缓存最多保留 10 分钟，超过后再进入直播就不再显示这张旧画面。
      */
     fun setKeepLastFrame(keep: Boolean) {
         isKeepLastFrame = keep
@@ -349,8 +350,8 @@ class MonitorVer @JvmOverloads constructor(
         if (key != null) {
             synchronized(keepFrameLock) {
                 val old = sKeepFrames.remove(key)
-                if (old != null && !old.isRecycled) {
-                    old.recycle()
+                if (old != null && !old.bitmap.isRecycled) {
+                    old.bitmap.recycle()
                 }
             }
         }
@@ -1048,10 +1049,13 @@ class MonitorVer @JvmOverloads constructor(
             return
         }
         isKeepFrameDirty = false
+        val savedAt = SystemClock.elapsedRealtime()
         synchronized(keepFrameLock) {
-            val old = sKeepFrames.put(key, copy)
-            if (old != null && old !== copy && !old.isRecycled) {
-                old.recycle()
+            //顺带丢掉已经超时的缓存，避免过期画面一直占着内存
+            pruneExpiredFramesLocked(savedAt)
+            val old = sKeepFrames.put(key, KeepFrame(copy, savedAt))
+            if (old != null && old.bitmap !== copy && !old.bitmap.isRecycled) {
+                old.bitmap.recycle()
             }
             //超出上限时淘汰最久未用的，避免缓存的画面长期占内存
             while (sKeepFrames.size > MAX_KEEP_FRAMES) {
@@ -1059,18 +1063,41 @@ class MonitorVer @JvmOverloads constructor(
                 if (!iterator.hasNext()) break
                 val evicted = iterator.next().value
                 iterator.remove()
-                if (!evicted.isRecycled) evicted.recycle()
+                if (!evicted.bitmap.isRecycled) evicted.bitmap.recycle()
             }
         }
         Liotc.d("Monitor", "keepCurrentFrame key=$key ${copy.width}x${copy.height}")
     }
 
-    /**没有实时帧时用于绘制的缓存帧（按当前 camera 取），未开启保留开关时返回 null*/
+    /**没有实时帧时用于绘制的缓存帧（按当前 camera 取）；未开启开关或已超过有效期时返回 null*/
     private fun keepFrameToDraw(): Bitmap? {
         if (!isKeepLastFrame) return null
         val key = keepFrameKey ?: return null
-        return synchronized(keepFrameLock) {
-            sKeepFrames[key]?.takeIf { !it.isRecycled }
+        val now = SystemClock.elapsedRealtime()
+        synchronized(keepFrameLock) {
+            val keep = sKeepFrames[key] ?: return null
+            val age = now - keep.savedAtUptime
+            if (age > KEEP_FRAME_TIMEOUT_MS) {
+                sKeepFrames.remove(key)
+                if (!keep.bitmap.isRecycled) keep.bitmap.recycle()
+                Liotc.d("Monitor", "keepFrameToDraw expired key=$key age=${age}ms")
+                return null
+            }
+            return keep.bitmap.takeIf { !it.isRecycled }
+        }
+    }
+
+    /**清掉已超过有效期的缓存帧（调用方需持有 [keepFrameLock]）*/
+    private fun pruneExpiredFramesLocked(now: Long) {
+        val iterator = sKeepFrames.entries.iterator()
+        while (iterator.hasNext()) {
+            val entry = iterator.next()
+            if (now - entry.value.savedAtUptime > KEEP_FRAME_TIMEOUT_MS) {
+                iterator.remove()
+                val bitmap = entry.value.bitmap
+                if (!bitmap.isRecycled) bitmap.recycle()
+                Liotc.d("Monitor", "keepFrame expired key=${entry.key}")
+            }
         }
     }
 
@@ -1714,15 +1741,25 @@ class MonitorVer @JvmOverloads constructor(
         private const val MAX_KEEP_FRAMES = 6
 
         /**
+         * 缓存帧的有效期：超过这个时间就不再显示。
+         * 设备离线太久后，上次的画面已经没有参考价值，继续画上去反而误导用户。
+         */
+        private const val KEEP_FRAME_TIMEOUT_MS = 10 * 60 * 1000L
+
+        /**缓存帧 + 保存时刻（[SystemClock.elapsedRealtime]，含设备休眠时间）*/
+        private class KeepFrame(val bitmap: Bitmap, val savedAtUptime: Long)
+
+        /**
          * 按 camera 分桶缓存的最后一帧：key = camera.uid + 通道。
          *
          * 只存在于进程内存，所以「退出 App 再进入」时自然没有缓存；
          * 同一 App 内退出直播界面再进入同一 camera 时，可以先把上次的画面画上去。
          * accessOrder = true 即 LRU：先淘汰最久没被绘制过的那路画面。
+         * 超过 [KEEP_FRAME_TIMEOUT_MS] 的帧取出时直接丢弃，不参与绘制。
          * Bitmap 不持有 Context，不会造成内存泄漏。
          */
         private val sKeepFrames =
-            LinkedHashMap<String, Bitmap>(MAX_KEEP_FRAMES, 0.75f, true)
+            LinkedHashMap<String, KeepFrame>(MAX_KEEP_FRAMES, 0.75f, true)
 
         /**保护 [sKeepFrames] 的读写与回收*/
         private val keepFrameLock = Any()
@@ -1740,7 +1777,7 @@ class MonitorVer @JvmOverloads constructor(
             synchronized(keepFrameLock) {
                 val iterator = sKeepFrames.values.iterator()
                 while (iterator.hasNext()) {
-                    val bitmap = iterator.next()
+                    val bitmap = iterator.next().bitmap
                     if (!bitmap.isRecycled) bitmap.recycle()
                 }
                 sKeepFrames.clear()

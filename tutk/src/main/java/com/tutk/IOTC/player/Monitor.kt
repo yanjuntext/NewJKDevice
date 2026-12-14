@@ -24,6 +24,7 @@ import com.tutk.IOTC.GifEncoder
 import com.tutk.IOTC.GifFrameBuffer
 import com.tutk.IOTC.Liotc
 import com.tutk.IOTC.camera.VideoQuality
+import com.tutk.IOTC.camera.VideoQualityTrace
 import com.tutk.IOTC.listener.*
 import com.tutk.IOTC.status.PlayMode
 import com.tutk.IOTC.status.RecordStatus
@@ -132,6 +133,9 @@ class Monitor @JvmOverloads constructor(
     private var mCurVideoWidth = 0
     private var mCurVideoHeight = 0
 
+    /** 清晰度切换追踪日志的节流时间戳 */
+    private var mLastFrameTraceLogAt = 0L
+
     private val mStartClickPoint = PointF()
 
     private var mBitmapWidth = 0
@@ -190,11 +194,26 @@ class Monitor @JvmOverloads constructor(
     private var isFirstDefaultFull = false
 
     /**
+     * 用户/宿主显式选择了铺满（裁剪式全屏）。
+     * 这是一份"状态位"，不再用 mRectCanvas 是否覆盖控件这种几何方式去推断，
+     * 否则返回直播页时 surface 重建 + 默认比例那一帧很容易被误判成铺满，并被一直保持下去。
+     */
+    private var isUserFull = false
+
+    /**
      * 是否首次显示时按比例铺满屏幕（超出部分裁剪）。
      * 关闭后首次显示按真实宽高比完整显示画面（横屏/竖屏都会留出黑边）。
      */
     fun setDefaultFull(isFull: Boolean) {
+        val changed = isDefaultFull != isFull
         isDefaultFull = isFull
+        if (!isFull && changed) {
+            //关闭默认铺满时，把之前残留的铺满状态一起清掉，
+            //保证重新进入直播页一定按真实比例居中显示（留黑边）
+            isFirstDefaultFull = false
+            isFullScreen = false
+            isUserFull = false
+        }
     }
 
     init {
@@ -245,13 +264,14 @@ class Monitor @JvmOverloads constructor(
                 //双击
                 override fun onDoubleTap(e: MotionEvent): Boolean {
                     if (nScreenWidth <= 0 || nScreenHeight <= 0) return true
-                    //显示区域不小于屏幕说明当前是铺满状态，双击归位；否则双击铺满
-                    val isFull = mRectCanvas.width() >= nScreenWidth &&
-                            mRectCanvas.height() >= nScreenHeight
+                    //用显式状态判断当前是否铺满：铺满则归位，否则铺满
+                    val isFull = isUserFull
                     Liotc.d("Monitor", "onDoubleTap isFull[$isFull] rect=$mRectCanvas")
                     if (isFull) {
+                        isUserFull = false
                         scaleToOrigin()
                     } else {
+                        isUserFull = true
                         _setFullScreen()
                     }
                     return true
@@ -293,18 +313,44 @@ class Monitor @JvmOverloads constructor(
         }
     }
 
-    /**设置充满全屏*/
+    /**设置充满全屏（只打标记，下次比例/尺寸变化时生效）*/
     fun setFullScreen() {
         isFullScreen = true
+        isUserFull = true
     }
 
     fun setNowFullScreen() {
+        isFullScreen = false
+        isUserFull = true
         _setFullScreen()
     }
 
     /**缩放至原始大小*/
     private fun scaleToOrigin() {
         applyOriginRect()
+    }
+
+    /**
+     * 复位画面显示状态（铺满/缩放/原始区域/已记录的画面尺寸）。
+     *
+     * 退出直播页时调用，保证下次进入一定是"按真实比例居中、留黑边"的初始状态，
+     * 不会把上一次的铺满状态带到下次进入（这也是返回后偶现铺满的直接原因）。
+     */
+    private fun resetDisplayState() {
+        isFirstDefaultFull = false
+        isFullScreen = false
+        isUserFull = false
+        mCurrentScale = 1f
+        mCurVideoWidth = 0
+        mCurVideoHeight = 0
+        //清掉已记录的帧尺寸，下次首帧一定会重新走 updateRatio + relayout
+        mBitmapWidth = 0
+        mBitmapHeight = 0
+        mRectCanvas.setEmpty()
+        vLeft = 0
+        vTop = 0
+        vRight = 0
+        vBottom = 0
     }
 
     /**设置最大缩放倍数*/
@@ -321,6 +367,7 @@ class Monitor @JvmOverloads constructor(
      *
      * 缓存只存在于进程内（内存），退出 App 后自然没有；
      * 不同 camera（camera.uid + 通道）各自缓存，互不串用。
+     * 每帧缓存最多保留 10 分钟，超过后再进入直播就不再显示这张旧画面。
      */
     fun setKeepLastFrame(keep: Boolean) {
         isKeepLastFrame = keep
@@ -334,8 +381,8 @@ class Monitor @JvmOverloads constructor(
         if (key != null) {
             synchronized(keepFrameLock) {
                 val old = sKeepFrames.remove(key)
-                if (old != null && !old.isRecycled) {
-                    old.recycle()
+                if (old != null && !old.bitmap.isRecycled) {
+                    old.bitmap.recycle()
                 }
             }
         }
@@ -530,6 +577,8 @@ class Monitor @JvmOverloads constructor(
         mCamera = null
 
         destroyRendjob()
+        //渲染线程已停止，这里复位显示状态是安全的；保证下次进入不会沿用本次的铺满状态
+        resetDisplayState()
     }
 
     /**
@@ -567,15 +616,17 @@ class Monitor @JvmOverloads constructor(
 
     /**
      * 比例变化后按新比例重算显示区域，并保持当前的铺满/原始显示状态。
+     *
+     * 注意：这里只能用 [isUserFull] / [isFullScreen] 这种显式状态判断是否铺满，
+     * 不能再用"mRectCanvas 是否覆盖控件"去推断。否则返回直播页时 surface 重建那一拍
+     * 用默认比例算出来的矩形恰好盖满控件，就会被误判成铺满并一直锁存下去（偶现）。
      */
     private fun relayoutVideoRect() {
         synchronized(this) {
             if (nScreenWidth <= 0 || nScreenHeight <= 0) return
-            val wasFullScreen = mRectCanvas.left <= 0 && mRectCanvas.top <= 0 &&
-                    mRectCanvas.right >= nScreenWidth && mRectCanvas.bottom >= nScreenHeight
             applyOriginRect()
-            //保持铺满状态，或应用宿主调用 setFullScreen() 后待生效的铺满
-            if (wasFullScreen || isFullScreen) {
+            //保持用户的铺满选择，或应用宿主调用 setFullScreen() 后待生效的铺满
+            if (isUserFull || isFullScreen) {
                 _setFullScreen()
             }
         }
@@ -710,6 +761,8 @@ class Monitor @JvmOverloads constructor(
         mCamera?.registerSessionChannelCallback(this)
         mCamera?.registerIOCallback(this)
         mCamera?.registerFrameCallback(this)
+        //直接启动视频，不再等待 0x032B；启动流程幂等，0x032B 回来时会再调一次(不会重复创建解码)
+        mCamera?.startShow(context, mAvChannel, withYuv = withYuv)
         //发送 0x032A 并启动超时重发，收到 0x032B 后取消
         audioCodecRetryCount = 0
         isAudioCodecResponded = false
@@ -835,10 +888,25 @@ class Monitor @JvmOverloads constructor(
     }
 
     fun setMonitorVideoQuality(quality: VideoQuality, stopShow: Boolean = false) {
+        Liotc.d(
+            "Monitor",
+            "setMonitorVideoQuality quality=$quality avChannel=$mAvChannel" +
+                    " connected=${mCamera?.isSessionConnected()}"
+        )
         if (mCamera?.isSessionConnected() == true) {
             if (mCamera?.setVideoQuality(mAvChannel, quality) == true) {
+                // 记录切换起点：之后收帧(RecvVideoJob)/解码(DecodeVideoJob)日志都会带
+                // "SW=xxxms" 相对时间，用来区分卡顿是「没收到帧」还是「解码慢/等 I 帧」
+                VideoQualityTrace.begin(
+                    "Monitor",
+                    "quality=$quality avChannel=$mAvChannel uid=${mCamera?.uid}"
+                )
                 changeQualityStopDecoderVideo(true)
+            } else {
+                VideoQualityTrace.log("Monitor", "setMonitorVideoQuality send fail quality=$quality")
             }
+        } else {
+            VideoQualityTrace.log("Monitor", "setMonitorVideoQuality ignored, session not connected")
         }
     }
 
@@ -1029,10 +1097,13 @@ class Monitor @JvmOverloads constructor(
             return
         }
         isKeepFrameDirty = false
+        val savedAt = SystemClock.elapsedRealtime()
         synchronized(keepFrameLock) {
-            val old = sKeepFrames.put(key, copy)
-            if (old != null && old !== copy && !old.isRecycled) {
-                old.recycle()
+            //顺带丢掉已经超时的缓存，避免过期画面一直占着内存
+            pruneExpiredFramesLocked(savedAt)
+            val old = sKeepFrames.put(key, KeepFrame(copy, savedAt))
+            if (old != null && old.bitmap !== copy && !old.bitmap.isRecycled) {
+                old.bitmap.recycle()
             }
             //超出上限时淘汰最久未用的，避免缓存的画面长期占内存
             while (sKeepFrames.size > MAX_KEEP_FRAMES) {
@@ -1040,18 +1111,41 @@ class Monitor @JvmOverloads constructor(
                 if (!iterator.hasNext()) break
                 val evicted = iterator.next().value
                 iterator.remove()
-                if (!evicted.isRecycled) evicted.recycle()
+                if (!evicted.bitmap.isRecycled) evicted.bitmap.recycle()
             }
         }
         Liotc.d("Monitor", "keepCurrentFrame key=$key ${copy.width}x${copy.height}")
     }
 
-    /**没有实时帧时用于绘制的缓存帧（按当前 camera 取），未开启保留开关时返回 null*/
+    /**没有实时帧时用于绘制的缓存帧（按当前 camera 取）；未开启开关或已超过有效期时返回 null*/
     private fun keepFrameToDraw(): Bitmap? {
         if (!isKeepLastFrame) return null
         val key = keepFrameKey ?: return null
-        return synchronized(keepFrameLock) {
-            sKeepFrames[key]?.takeIf { !it.isRecycled }
+        val now = SystemClock.elapsedRealtime()
+        synchronized(keepFrameLock) {
+            val keep = sKeepFrames[key] ?: return null
+            val age = now - keep.savedAtUptime
+            if (age > KEEP_FRAME_TIMEOUT_MS) {
+                sKeepFrames.remove(key)
+                if (!keep.bitmap.isRecycled) keep.bitmap.recycle()
+                Liotc.d("Monitor", "keepFrameToDraw expired key=$key age=${age}ms")
+                return null
+            }
+            return keep.bitmap.takeIf { !it.isRecycled }
+        }
+    }
+
+    /**清掉已超过有效期的缓存帧（调用方需持有 [keepFrameLock]）*/
+    private fun pruneExpiredFramesLocked(now: Long) {
+        val iterator = sKeepFrames.entries.iterator()
+        while (iterator.hasNext()) {
+            val entry = iterator.next()
+            if (now - entry.value.savedAtUptime > KEEP_FRAME_TIMEOUT_MS) {
+                iterator.remove()
+                val bitmap = entry.value.bitmap
+                if (!bitmap.isRecycled) bitmap.recycle()
+                Liotc.d("Monitor", "keepFrame expired key=${entry.key}")
+            }
         }
     }
 
@@ -1248,6 +1342,8 @@ class Monitor @JvmOverloads constructor(
         var b = t + scaleHeight
         Liotc.d("Monitor", "scaleVideo 4 ")
         if (scaleWidth <= origWidth || scaleHeight <= origHeight) {
+            //缩回原始大小，铺满状态随之结束
+            isUserFull = false
             l = vLeft
             t = vTop
             r = vRight
@@ -1278,15 +1374,25 @@ class Monitor @JvmOverloads constructor(
             "surfaceChanged [screen[$nScreenWidth,$nScreenHeight]],[surface[$width,$height]],measured[$measuredWidth,$measuredHeight],wr=${widthRation} hr=${heightRation}"
         )
         synchronized(this) {
-            nScreenWidth = measuredWidth
-            nScreenHeight = measuredHeight
-            mRectMonitor.set(0, 0, width, height)
+            //画布尺寸必须以 surface 为准（lockCanvas 拿到的就是这块区域），measured 只做兜底：
+            //返回直播页时 measuredWidth/measuredHeight 可能还是上一次的尺寸，用它算显示区域会算错
+            val w = if (width > 0) width else measuredWidth
+            val h = if (height > 0) height else measuredHeight
+            mRectMonitor.set(0, 0, w, h)
+            val sizeChanged = w != nScreenWidth || h != nScreenHeight
+            nScreenWidth = w
+            nScreenHeight = h
 
-            //按当前显示比例（可能是首帧给出的竖屏比例）居中计算显示区域
-            applyOriginRect()
-
-            Liotc.d("Monitor", "_setFullScreen surfaceChanged[$isFullScreen]")
-
+            //尺寸没变就不重算，避免打断当前显示区域（也避免用默认比例覆盖首帧给出的真实比例）
+            if (sizeChanged || mRectCanvas.isEmpty) {
+                //按当前显示比例（可能是首帧给出的竖屏比例）居中计算显示区域
+                applyOriginRect()
+            }
+            //保持用户的铺满选择
+            if (isUserFull || isFullScreen) {
+                _setFullScreen()
+            }
+            Liotc.d("Monitor", "surfaceChanged rect=$mRectCanvas isUserFull=$isUserFull")
         }
         surfaceIsDestroy = false
         canDraw = true
@@ -1294,6 +1400,8 @@ class Monitor @JvmOverloads constructor(
         renderJob(holder)
         if (!isFirstDefaultFull && isDefaultFull) {
             isFirstDefaultFull = true
+            isFullScreen = false
+            isUserFull = true
             _setFullScreen()
         }
     }
@@ -1330,8 +1438,12 @@ class Monitor @JvmOverloads constructor(
                 renderJob(holder)
             }
 
-            nScreenWidth = measuredWidth
-            nScreenHeight = measuredHeight
+            //与 surfaceChanged 保持一致：统一使用 surface 尺寸。
+            //surface 还没就绪时保持原值，避免用 0 或过期的 measured 尺寸算出错误矩形
+            if (mRectMonitor.width() > 0 && mRectMonitor.height() > 0) {
+                nScreenWidth = mRectMonitor.width()
+                nScreenHeight = mRectMonitor.height()
+            }
 
             //视频分辨率是否变化（首次收到帧时 mBitmapWidth/mBitmapHeight 为 0，不参与判断）
             val isFrameSizeChanged = (bmp?.width ?: 0) > 0 && (bmp?.height ?: 0) > 0 &&
@@ -1345,6 +1457,19 @@ class Monitor @JvmOverloads constructor(
             }
             mBitmapWidth = bmp?.width ?: 0
             mBitmapHeight = bmp?.height ?: 0
+
+            //清晰度切换排查：记录「解码结果真正到达界面」的时刻/分辨率（节流 500ms）
+            if (VideoQualityTrace.isActive()) {
+                val traceNow = SystemClock.uptimeMillis()
+                if (isFrameSizeChanged || traceNow - mLastFrameTraceLogAt >= 500L) {
+                    mLastFrameTraceLogAt = traceNow
+                    VideoQualityTrace.log(
+                        "Monitor",
+                        "receiveFrameData ${bmp?.width}x${bmp?.height}" +
+                                " frameSizeChanged=$isFrameSizeChanged"
+                    )
+                }
+            }
 
             swapFrame(bmp)
             //GIF 录制：把新帧按间隔采样存进环形缓冲（内部自己缩放/拷贝，不持有原帧）
@@ -1604,6 +1729,8 @@ class Monitor @JvmOverloads constructor(
         onAudioListener?.onTalkStatus(status)
     }
 
+
+
     override fun onAudioRecordVolume(volume: Double) {
         onAudioListener?.onAudioRecordVolume(volume)
     }
@@ -1661,15 +1788,25 @@ class Monitor @JvmOverloads constructor(
         private const val MAX_KEEP_FRAMES = 6
 
         /**
+         * 缓存帧的有效期：超过这个时间就不再显示。
+         * 设备离线太久后，上次的画面已经没有参考价值，继续画上去反而误导用户。
+         */
+        private const val KEEP_FRAME_TIMEOUT_MS = 10 * 60 * 1000L
+
+        /**缓存帧 + 保存时刻（[SystemClock.elapsedRealtime]，含设备休眠时间）*/
+        private class KeepFrame(val bitmap: Bitmap, val savedAtUptime: Long)
+
+        /**
          * 按 camera 分桶缓存的最后一帧：key = camera.uid + 通道。
          *
          * 只存在于进程内存，所以「退出 App 再进入」时自然没有缓存；
          * 同一 App 内退出直播界面再进入同一 camera 时，可以先把上次的画面画上去。
          * accessOrder = true 即 LRU：先淘汰最久没被绘制过的那路画面。
+         * 超过 [KEEP_FRAME_TIMEOUT_MS] 的帧取出时直接丢弃，不参与绘制。
          * Bitmap 不持有 Context，不会造成内存泄漏。
          */
         private val sKeepFrames =
-            LinkedHashMap<String, Bitmap>(MAX_KEEP_FRAMES, 0.75f, true)
+            LinkedHashMap<String, KeepFrame>(MAX_KEEP_FRAMES, 0.75f, true)
 
         /**保护 [sKeepFrames] 的读写与回收*/
         private val keepFrameLock = Any()
@@ -1687,7 +1824,7 @@ class Monitor @JvmOverloads constructor(
             synchronized(keepFrameLock) {
                 val iterator = sKeepFrames.values.iterator()
                 while (iterator.hasNext()) {
-                    val bitmap = iterator.next()
+                    val bitmap = iterator.next().bitmap
                     if (!bitmap.isRecycled) bitmap.recycle()
                 }
                 sKeepFrames.clear()

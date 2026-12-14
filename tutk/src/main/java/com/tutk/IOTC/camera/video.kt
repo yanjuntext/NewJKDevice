@@ -28,8 +28,12 @@ fun initVideoDebug(debug: Boolean){
 /**
  * 直播链路日志总开关。
  * 直接走 android.util.Log，不依赖 Liotc.setDebugLog（默认关闭）。
+ *
+ * 默认值跟随当前构建类型：debug 包开、release 包关（[BuildConfig.DEBUG]）。
+ * 宿主若以 release aar 方式依赖、又想在 debug 包看日志，
+ * 可在 Application.onCreate 里调用 [initVideoDebug] 显式打开。
  */
-internal var VIDEO_DEBUG = true
+internal var VIDEO_DEBUG: Boolean = false
 
 private const val LOG_TAG = "JKVideo"
 
@@ -39,6 +43,81 @@ internal fun vLog(tag: String, msg: String) {
 
 internal fun vErr(tag: String, msg: String) {
     if (VIDEO_DEBUG) Log.e(LOG_TAG, "$tag: $msg")
+}
+
+/**
+ * 清晰度切换排查追踪。
+ *
+ * 切清晰度后，[RecvVideoJob]（收帧）与 [DecodeVideoJob]（解码）两侧的日志
+ * 都会带上 "SW=xxxms "（距切换请求的相对时间），据此判断卡顿 2~3s 的原因：
+ * - 收帧侧断流：NOREADY 期间没有任何帧（设备/链路没给数据）→ 接收问题；
+ * - 收帧正常但解码侧 wait I frame / recreate decoder / decode 耗时高 → 解码问题。
+ *
+ * 切换后前 [PER_FRAME_WINDOW_MS] 内逐帧打印，之后按 [SUMMARY_INTERVAL_MS] 节流，
+ * 避免长时间刷屏；[WINDOW_MS] 之外的日志不带 SW 前缀。
+ */
+internal object VideoQualityTrace {
+    private const val PER_FRAME_WINDOW_MS = 5_000L
+    private const val SUMMARY_INTERVAL_MS = 500L
+    private const val WINDOW_MS = 20_000L
+
+    @Volatile
+    private var beginAt = 0L
+
+    /** 各日志源独立的节流时间戳：0=收帧 1=解码，避免互相抢打印窗口 */
+    @Volatile
+    private var lastLogAt = longArrayOf(0L, 0L)
+
+    fun begin(tag: String, detail: String) {
+        if (!VIDEO_DEBUG) return
+        beginAt = SystemClock.uptimeMillis()
+        lastLogAt = longArrayOf(0L, 0L)
+        vLog("QualityTrace", "===== quality switch begin from $tag: $detail =====")
+    }
+
+    /** 距切换请求的毫秒数；不在切换窗口内返回 -1 */
+    fun elapsed(): Long {
+        val at = beginAt
+        if (at <= 0L) return -1L
+        val d = SystemClock.uptimeMillis() - at
+        return if (d in 0L..WINDOW_MS) d else -1L
+    }
+
+    /** 日志前缀："SW=123ms "；不在切换窗口内返回空串 */
+    fun prefix(): String {
+        if (!VIDEO_DEBUG) return ""
+        val d = elapsed()
+        return if (d < 0L) "" else "SW=${d}ms "
+    }
+
+    /** 是否处于切换追踪窗口内 */
+    fun isActive(): Boolean = VIDEO_DEBUG && elapsed() >= 0L
+
+    /** 自带 SW 前缀的日志（不受 Liotc 日志开关影响） */
+    fun log(tag: String, msg: String) {
+        if (!VIDEO_DEBUG) return
+        vLog(tag, prefix() + msg)
+    }
+
+    /**
+     * 切换窗口内是否打印这条逐帧日志。
+     * 前 5s 全打；之后每 500ms 打一条；解码耗时 >= 30ms 的帧始终打印。
+     *
+     * @param slot 日志源，0=收帧 1=解码（各自独立节流）
+     */
+    fun shouldLogFrame(costMs: Long = 0L, slot: Int = 0): Boolean {
+        if (!VIDEO_DEBUG) return false
+        val d = elapsed()
+        if (d < 0L) return false
+        val last = lastLogAt[slot]
+        if (d <= PER_FRAME_WINDOW_MS || costMs >= 30L ||
+            d - last >= SUMMARY_INTERVAL_MS
+        ) {
+            lastLogAt[slot] = d
+            return true
+        }
+        return false
+    }
 }
 
 /** 追帧阈值：应用内队列积压超过该帧数就跳到最新 I 帧（约 400ms @15fps） */
@@ -362,6 +441,9 @@ class RecvVideoJob(
         // ★ 停推检测：上一次收到完整视频帧的单调时钟时刻 + 期间连续 NOREADY 次数
         var nLastRecvFrameAt = 0L
         var nNoDataCount = 0
+        // ★ 清晰度切换排查：切换窗口内「取不到帧」的起点与持续次数（0 表示当前未断流）
+        var traceNoDataSince = 0L
+        var traceNoDataCount = 0
 
         val outBufSize = IntArray(1)
         val outFrmSize = IntArray(1)
@@ -403,7 +485,7 @@ class RecvVideoJob(
                 val nowUp = SystemClock.uptimeMillis()
                 if (nowUp - nLastCatchUpAt >= CATCH_UP_MIN_INTERVAL_MS) {
                     nLastCatchUpAt = nowUp
-                    d("catch up: request I frame + clean sdk video buf")
+                    d(VideoQualityTrace.prefix() + "catch up: request I frame + clean sdk video buf")
                     requestIFrame()
                     // 用 NB（non-blocking）版本，避免阻塞接收线程导致缓冲继续堆积。
                     // 实测部分 SDK 上 NB 版直接返回 -1（等于没清）。这种情况**不要**
@@ -417,7 +499,10 @@ class RecvVideoJob(
                         AVAPIs.avClientCleanVideoBufNB(getAvIndex())
                     }.getOrDefault(-1)
                     if (ret >= 0) {
-                        d("catch up done: cleanNB ret=$ret cost=${SystemClock.uptimeMillis() - t0}ms")
+                        d(
+                            VideoQualityTrace.prefix() +
+                                    "catch up done: cleanNB ret=$ret cost=${SystemClock.uptimeMillis() - t0}ms"
+                        )
                     } else if (!cleanBufNbUnsupported) {
                         cleanBufNbUnsupported = true
                         d("clean video buf NB unsupported (ret=$ret), skip cleaning (blocking version causes 4s stall)")
@@ -516,9 +601,10 @@ class RecvVideoJob(
                     val recvNow = SystemClock.uptimeMillis()
                     if (nLastRecvFrameAt > 0L) {
                         val gap = recvNow - nLastRecvFrameAt
-                        if (gap >= VIDEO_STALL_LOG_MS) {
+                        if (VIDEO_DEBUG && gap >= VIDEO_STALL_LOG_MS) {
                             d(
-                                "video stall: gap=${gap}ms noData=${nNoDataCount}" +
+                                VideoQualityTrace.prefix() +
+                                        "video stall: gap=${gap}ms noData=${nNoDataCount}" +
                                         " prevFrmNo=$nPrevFrmNo currFrmNo=$currFrmNo" +
                                         " devTime=${fram.deviceCurrentTime}" +
                                         " queue=${avChannel?.VideoFrameQueue?.mSize}"
@@ -527,6 +613,29 @@ class RecvVideoJob(
                     }
                     nLastRecvFrameAt = recvNow
                     nNoDataCount = 0
+
+                    // ★ 清晰度切换排查：断流恢复 + 每帧到达情况（判断帧是否到、间隔多大）
+                    if (VideoQualityTrace.isActive()) {
+                        if (traceNoDataSince > 0L) {
+                            val stall = SystemClock.uptimeMillis() - traceNoDataSince
+                            d(
+                                VideoQualityTrace.prefix() +
+                                        "recv data resumed after ${stall}ms" +
+                                        " NOREADY($traceNoDataCount) frmNo=$currFrmNo iF=${fram.isIFrame()}"
+                            )
+                            traceNoDataSince = 0L
+                            traceNoDataCount = 0
+                        }
+                        if (VideoQualityTrace.shouldLogFrame()) {
+                            d(
+                                VideoQualityTrace.prefix() +
+                                        "recv frm frmNo=$currFrmNo iF=${fram.isIFrame()}" +
+                                        " codec=$nCodecId size=$nReadSize" +
+                                        " devTime=${fram.deviceCurrentTime}" +
+                                        " queue=${avChannel?.VideoFrameQueue?.mSize}"
+                            )
+                        }
+                    }
 
                     when (nCodecId) {
                         AVFrame.MEDIA_CODEC_VIDEO_H264,
@@ -557,6 +666,13 @@ class RecvVideoJob(
                                     nPrevFrmNo = currFrmNo
                                     avChannel?.videoFPS = (avChannel?.videoFPS ?: 0) + 1
                                     avChannel?.VideoFrameQueue?.addLast(fram)
+                                } else if (VideoQualityTrace.isActive()) {
+                                    // 切换分辨率后帧号可能重排，非 I 帧会被这里丢弃
+                                    d(
+                                        VideoQualityTrace.prefix() +
+                                                "recv drop discontinuous frmNo=$currFrmNo" +
+                                                " prevFrmNo=$nPrevFrmNo iF=${fram.isIFrame()}"
+                                    )
                                 }
                             }
                         }
@@ -612,6 +728,19 @@ class RecvVideoJob(
 
                 nReadSize == AVAPIs.AV_ER_DATA_NOREADY -> {
                     nNoDataCount++
+                    // ★ 清晰度切换排查：记录「SDK 取不到帧」的起点，恢复时打印断开时长
+                    if (VideoQualityTrace.isActive()) {
+                        if (traceNoDataSince == 0L) {
+                            traceNoDataSince = SystemClock.uptimeMillis()
+                            traceNoDataCount = 0
+                            d(
+                                VideoQualityTrace.prefix() +
+                                        "recv NOREADY start (no video data) codec=$nCodecId" +
+                                        " queue=${avChannel?.VideoFrameQueue?.mSize}"
+                            )
+                        }
+                        traceNoDataCount++
+                    }
                     delay(32)
                     if (mNoFramIndex >= 0) {
                         mNoFramIndex++
@@ -634,6 +763,13 @@ class RecvVideoJob(
                     mNoFramIndex = 0
                     nFrmCount++
                     nIncompleteFrmCount++
+                    if (VideoQualityTrace.shouldLogFrame()) {
+                        d(
+                            VideoQualityTrace.prefix() +
+                                    "recv lost frame nReadSize=$nReadSize codec=$nCodecId" +
+                                    " incompleteTotal=$nIncompleteFrmCount"
+                        )
+                    }
                 }
 
                 nReadSize == AVAPIs.AV_ER_INCOMPLETE_FRAME -> {
@@ -646,6 +782,14 @@ class RecvVideoJob(
                         || pFrmInfoBuf[2].toInt() == 0
                     ) {
                         nIncompleteFrmCount++
+                        if (VideoQualityTrace.shouldLogFrame()) {
+                            d(
+                                VideoQualityTrace.prefix() +
+                                        "recv incomplete frame codec=$nCodecId" +
+                                        " frmSize=${outFrmSize[0]} bufSize=${outBufSize[0]}" +
+                                        " infoSize=${outFrmInfoBufSize[0]}"
+                            )
+                        }
                     } else {
                         val _framData = ByteArray(outFrmSize[0])
                         System.arraycopy(buf, 0, _framData, 0, outFrmSize[0])
@@ -854,13 +998,20 @@ class DecodeVideoJob(
         var isWaitIFrame = true
         // 开始等待 I 帧的时刻，用于超时兜底（避免设备不响应 511 时画面永久定格）
         var waitIFrameAt = 0L
+        // 上一帧送显时刻，用于打印「出图间隔」（即肉眼看到的卡顿时长）
+        var lastPostedAt = 0L
 
         while (isRunning && currentCoroutineContext().isActive) {
             avChannel?.refreshSid()
 
             if (isChangeVideoQuality) {
-                d("changeQuality: destroy decoder")
+                val releaseStart = SystemClock.uptimeMillis()
+                d(VideoQualityTrace.prefix() + "changeQuality: destroy decoder")
                 releaseDecoder()
+                d(
+                    VideoQualityTrace.prefix() +
+                            "changeQuality: decoder released cost=${SystemClock.uptimeMillis() - releaseStart}ms"
+                )
                 isChangeVideoQuality = false
                 decodeFailCount = 0
                 isWaitIFrame = true
@@ -901,7 +1052,15 @@ class DecodeVideoJob(
 
             if (isWaitIFrame) {
                 val waitNow = SystemClock.uptimeMillis()
-                if (waitIFrameAt == 0L) waitIFrameAt = waitNow
+                if (waitIFrameAt == 0L) {
+                    waitIFrameAt = waitNow
+                    d(
+                        VideoQualityTrace.prefix() +
+                                "decode wait I frame start, frmNo=${mAvFrame.frmNo}" +
+                                " iF=${mAvFrame.isIFrame()} queue=${queue.mSize}" +
+                                " decoder=${multipDeviceDecoderVideoInfo != null}"
+                    )
+                }
                 if (!mAvFrame.isIFrame()) {
                     // 等不到 I 帧时不能无限丢弃：设备若不响应 511，
                     // 画面会一直定格在上一帧，比花屏更糟。
@@ -915,6 +1074,11 @@ class DecodeVideoJob(
                         continue
                     }
                 } else {
+                    d(
+                        VideoQualityTrace.prefix() +
+                                "decode got I frame after ${waitNow - waitIFrameAt}ms," +
+                                " frmNo=${mAvFrame.frmNo} size=${mAvFrame.frmSize} queue=${queue.mSize}"
+                    )
                     waitIFrameAt = 0L
                 }
             }
@@ -960,6 +1124,7 @@ class DecodeVideoJob(
                         0L
                     }
 
+                    val decodeStart = SystemClock.uptimeMillis()
                     val decodeResult = if (withYuv) {
                         mVideoBuffer?.let { b ->
                             multipDeviceDecoderVideoInfo?.decode(b, avFrameSize, pts, mYuvData)
@@ -969,25 +1134,42 @@ class DecodeVideoJob(
                             multipDeviceDecoderVideoInfo?.decode(b, avFrameSize, pts)
                         } ?: -1
                     }
+                    val decodeCost = SystemClock.uptimeMillis() - decodeStart
 
                     val w = multipDeviceDecoderVideoInfo?.getWidth() ?: 0
                     val h = multipDeviceDecoderVideoInfo?.getHeight() ?: 0
+
+                    // ★ 清晰度切换排查：解码耗时 / 输出分辨率 / 出图间隔（= 肉眼卡顿时长）
+                    if (VideoQualityTrace.shouldLogFrame(decodeCost, 1)) {
+                        d(
+                            VideoQualityTrace.prefix() +
+                                    "decode frmNo=${mAvFrame.frmNo} iF=${mAvFrame.isIFrame()}" +
+                                    " cost=${decodeCost}ms result=$decodeResult" +
+                                    " out=${w}x$h size=$avFrameSize" +
+                                    " gap=${if (lastPostedAt > 0L) SystemClock.uptimeMillis() - lastPostedAt else -1}ms" +
+                                    " queue=${queue.mSize}"
+                        )
+                    }
                     // 注意：result==0 且 w/h==0 表示“数据已喂入但还没解出完整帧”，
                     // 是解码器刚创建后的正常状态，不是错误，只有 result<0 才是真失败。
                     if (decodeResult < 0) {
                         decodeFailCount++
                         if (decodeFailCount <= 3 || decodeFailCount % 30 == 0) {
                             e(
-                                "decode fail count=$decodeFailCount w=$w h=$h" +
+                                VideoQualityTrace.prefix() +
+                                        "decode fail count=$decodeFailCount w=$w h=$h" +
                                         " result=$decodeResult iF=${mAvFrame.isIFrame()}" +
-                                        " size=$avFrameSize"
+                                        " size=$avFrameSize cost=${decodeCost}ms"
                             )
                         }
                         // 连续失败多次：解码器状态与码流不匹配（分辨率/画质被设备侧切换），
                         // 重建解码器并从下一个 I 帧重新开始，代替旧的“按 I 帧大小猜”逻辑。
                         if (decodeFailCount >= MAX_DECODE_FAIL_BEFORE_RECREATE) {
                             decodeFailCount = 0
-                            d("recreate decoder after $MAX_DECODE_FAIL_BEFORE_RECREATE decode failures")
+                            d(
+                                VideoQualityTrace.prefix() +
+                                        "recreate decoder after $MAX_DECODE_FAIL_BEFORE_RECREATE decode failures"
+                            )
                             releaseDecoder()
                             isWaitIFrame = true
                             // 让接收线程清缓存并请求 I 帧，避免长时间等不到关键帧
@@ -1099,6 +1281,7 @@ class DecodeVideoJob(
                             mAvFrame.deviceCurrentTime
                         )
                         avChannel.lastFrame = bmp
+                        lastPostedAt = SystemClock.uptimeMillis()
                     }
 
                     if (LocalRecordHelper.recording
@@ -1209,7 +1392,8 @@ class DecodeVideoJob(
 
     private fun ensureDecoder(codecId: Int): Boolean {
         if (multipDeviceDecoderVideoInfo != null) return true
-        e("ensureDecoder creating codec=$codecId")
+        val createStart = SystemClock.uptimeMillis()
+        e(VideoQualityTrace.prefix() + "ensureDecoder creating codec=$codecId")
         return runCatching {
             multipDeviceDecoderVideoInfo = MultiDeviceDecoder(
                 avChannel?.camera?.uid ?: "",
@@ -1220,7 +1404,10 @@ class DecodeVideoJob(
             mVideoBuffer = ByteBuffer.allocateDirect(MAX_FRAMEBUF)
             mYuvData = ByteArray(MAX_FRAMEBUF)
             mArgbData = ByteArray(MAX_FRAMEBUF)
-            e("ensureDecoder created ok")
+            e(
+                VideoQualityTrace.prefix() +
+                        "ensureDecoder created ok cost=${SystemClock.uptimeMillis() - createStart}ms"
+            )
             true
         }.getOrElse {
             e("ensureDecoder fail codec=$codecId err=${it.message}", it)
