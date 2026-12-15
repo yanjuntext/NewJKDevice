@@ -5,12 +5,9 @@
  */
 package com.tutk.IOTC;
 
-import androidx.annotation.Keep;
-
 /**
 * Enum the master region type that IOTCAPI supports.
 */
-@Keep
 public enum Region {
     REGION_ALL(0),
     REGION_CN(1),

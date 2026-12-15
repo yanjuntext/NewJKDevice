@@ -13,10 +13,7 @@
 
 package com.tutk.IOTC;
 
-import androidx.annotation.Keep;
-
 //base on the struct st_AvStatus in AVAPIs.h
-@Keep
 public class St_AvStatus
 {
     public int AvVersion;

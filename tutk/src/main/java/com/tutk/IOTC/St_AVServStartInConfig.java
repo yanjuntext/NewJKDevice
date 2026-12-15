@@ -13,10 +13,7 @@
 
 package com.tutk.IOTC;
 
-import androidx.annotation.Keep;
-
 //base on the struct _AVServStartInConfig in AVAPIs.h
-@Keep
 public class St_AVServStartInConfig
 {
     public int iotc_session_id;
@@ -34,8 +31,4 @@ public class St_AVServStartInConfig
     public AVAPIs.avChangePasswordRequestFn change_password_request = null;
     public AVAPIs.avJsonCtrlRequestFn json_request = null;
     public String dtls_cipher_suites = null;
-    public int disable_fec;
-    public int accept_empty_password;
-    public int support_video_on_connect;
-    public int support_audio_on_connect;
 }

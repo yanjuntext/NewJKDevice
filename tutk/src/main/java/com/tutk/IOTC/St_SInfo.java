@@ -14,9 +14,6 @@
 
 package com.tutk.IOTC;
 
-import androidx.annotation.Keep;
-
-@Keep
 //base on struct st_SInfo of IOTCAPIs.h
 public class St_SInfo {
 	public byte 	Mode;

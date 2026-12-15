@@ -1,11 +1,8 @@
 package com.tutk.IOTC;
 
-import androidx.annotation.Keep;
-
 /**
  * Enum the log level
  */
-@Keep
 public enum LogLevel {
     LEVEL_VERBOSE(0),
     LEVEL_DEBUG(1),

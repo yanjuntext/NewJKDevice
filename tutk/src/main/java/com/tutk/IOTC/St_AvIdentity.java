@@ -13,10 +13,7 @@
 
 package com.tutk.IOTC;
 
-import androidx.annotation.Keep;
-
 //base on the struct AvIdentity in AVAPIs.h
-@Keep
 public class St_AvIdentity
 {
     public int length;
