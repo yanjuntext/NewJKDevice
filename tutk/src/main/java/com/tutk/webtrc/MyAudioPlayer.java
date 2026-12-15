@@ -25,8 +25,17 @@ public class MyAudioPlayer implements a.OnRecordVolumeListener {
         this.enableSystemAEC = true;
     }
 
+    /**
+     * 全局单例，保留用于兼容单路场景。
+     * 多路 PCM 双向语音请使用 {@link #newInstance()}：每路一个实例、一个 AEC 句柄。
+     */
     public static MyAudioPlayer getInstance() {
         return MyAudioPlayerHolder.instance;
+    }
+
+    /** 创建独立实例，多路 PCM 双向语音下每个通道一份。 */
+    public static MyAudioPlayer newInstance() {
+        return new MyAudioPlayer();
     }
 
     public MyAudioPlayer init(Context var1, RecodeAudioDataListener var2) {
@@ -39,7 +48,8 @@ public class MyAudioPlayer implements a.OnRecordVolumeListener {
 
     public synchronized MyAudioPlayer init(Context var1, RecodeAudioDataListener var2, Frequency var3, int var4) {
         if (this.mHasInit) {
-            this.stop();
+            // stop() 只停线程，release() 才会销毁 native AEC 句柄，避免重新 init 时泄漏
+            this.release();
         }
 
         if (var1 == null) {

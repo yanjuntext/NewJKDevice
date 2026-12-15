@@ -18,6 +18,7 @@ import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.os.Message
+import android.os.SystemClock
 import android.provider.MediaStore
 import android.util.AttributeSet
 import android.view.GestureDetector
@@ -52,6 +53,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
@@ -168,6 +170,64 @@ class PlaybackMonitor @JvmOverloads constructor(
     var withYuv = false
 
     private var mSeekTime = 0
+
+    /**已发出、但还没收到响应的 STOP 命令数：这些 STOP 响应属于已经废弃的旧会话，不能再去影响当前回放*/
+    private var mPendingStopResp = 0
+
+    /**最近一次发出 START 命令的时刻*/
+    private var mLastStartCmdAt = 0L
+
+    /**最近一次发出 STOP 命令的时刻*/
+    private var mLastStopCmdAt = 0L
+
+    /**最近一次发出「影响播放进度」的命令（START/SEEK/恢复）的时刻，用于避免把定位耗时误判成卡死*/
+    private var mLastPlayCmdAt = 0L
+
+    /**STOP 响应有效期，超过则认为不是本次 STOP 命令的响应*/
+    private val STOP_RESP_VALID_MS = 5000L
+
+    /**进度允许超出总时长的容差，超过则认为是设备时间戳异常*/
+    private val PROGRESS_JUMP_TOLERANCE_MS = 3000L
+
+    /**播放中连续这么久收不到任何视频帧，认为回放已经卡死（设备不再推数据）*/
+    private val PLAYBACK_STALL_MS = 5000L
+
+    /**进度距离总时长这么近时，数据停止视为「正常播放结束」而不是卡死*/
+    private val PLAYBACK_END_TOLERANCE_MS = 1500L
+
+    /**两次自动恢复之间的最小间隔*/
+    private val PLAYBACK_RECOVER_COOLDOWN_MS = 10_000L
+
+    /**同一次回放最多自动恢复次数，超过则上报错误由界面处理*/
+    private val PLAYBACK_RECOVER_MAX = 2
+
+    /**回放卡死看门狗*/
+    private var mWatchdogJob: Job? = null
+
+    /**最近一次收到视频帧（设备时间戳回调）的时刻，用于卡死检测*/
+    private var mLastFrameDataAt = 0L
+
+    /**最近一次自动恢复的时刻*/
+    private var mLastRecoverAt = 0L
+
+    /**本次回放已自动恢复的次数*/
+    private var mRecoverCount = 0
+
+    /**自动恢复流程里自己发出的 STOP 的响应：只做内部清理，不能当成"播放结束"回调给界面*/
+    private var mRecoveringStopResp = false
+
+    /**自动恢复 STOP 响应的有效窗口，超过则认为标志已失效*/
+    private val RECOVER_STOP_RESP_VALID_MS = 2500L
+
+    /**
+     * 用户已请求暂停。
+     * 设备卡死时连 PAUSE 响应都可能收不到，[mPlaybackStatus] 会一直是 PLAYING，
+     * 靠这个标志让看门狗和自动恢复让路，避免「用户点了暂停，画面自己又播起来」
+     */
+    private var mPauseIntent = false
+
+    /**自动恢复流程里等待发送的 START，用户暂停或离开页面时要能取消*/
+    private var mRecoverStartRunnable: Runnable? = null
 
     private var canDraw = false
     private var mMonitorThread: MonitorThread? = null
@@ -306,6 +366,7 @@ class PlaybackMonitor @JvmOverloads constructor(
                                         duration = mRecordDuration,
                                         index = mRecordIndex
                                     )
+                                    mLastStartCmdAt = SystemClock.uptimeMillis()
                                 }
                             }
                         }
@@ -553,6 +614,11 @@ class PlaybackMonitor @JvmOverloads constructor(
         mRecordIndex = index
         mOnPlaybackCallback = playBackCallback
         mCamera = camera
+        //新的手动播放：自动恢复次数重新计数
+        mRecoverCount = 0
+        mLastRecoverAt = 0L
+        mPauseIntent = false
+        cancelPendingRecoverStart()
 
         mCamera?.registerSessionChannelCallback(this)
         mCamera?.registerIOCallback(this)
@@ -568,6 +634,7 @@ class PlaybackMonitor @JvmOverloads constructor(
                         duration = duration,
                         index = index
                     )
+                    mLastStartCmdAt = SystemClock.uptimeMillis()
                 }
             }
         }
@@ -585,6 +652,11 @@ class PlaybackMonitor @JvmOverloads constructor(
         Liotc.d(TAG, "restartPlayback 1111")
         isSeekTo = false
         mSeekTime = 0
+        //新的手动播放：自动恢复次数重新计数
+        mRecoverCount = 0
+        mLastRecoverAt = 0L
+        mPauseIntent = false
+        cancelPendingRecoverStart()
         if (mRecordEvent == null) {
             startPlayback(camera, event, duration, index, playBackCallback)
             return
@@ -620,14 +692,43 @@ class PlaybackMonitor @JvmOverloads constructor(
 
 
     fun changePlayStatus() {
-        Liotc.d(TAG, "restartPlayback changePlayStatus 111")
+        Liotc.d(
+            TAG,
+            "restartPlayback changePlayStatus 111 mPlaybackStatus=$mPlaybackStatus pauseIntent=$mPauseIntent"
+        )
         if (mAvChannel >= 0 && (mPlaybackStatus == PlaybackStatus.PLAYING || mPlaybackStatus == PlaybackStatus.PAUSE)) {
             mRecordEvent?.let {
+                if (mPlaybackStatus == PlaybackStatus.PLAYING) {
+                    //用户要暂停：立刻记下意图并取消自动恢复里还没发出的 START，
+                    //否则 400ms 后那条 START 会把暂停「复活」，画面自己在跑
+                    mPauseIntent = true
+                    cancelPendingRecoverStart()
+                    //设备已经不推帧时 PAUSE 响应也可能收不到，本地先把进度计时停掉
+                    stopPlayTime()
+                } else {
+                    mPauseIntent = false
+                }
                 Liotc.d(TAG, "restartPlayback changePlayStatus 222")
                 mCamera.playback(type = PlaybackStatus.PAUSE, time = it)
             }
         } else if ((mAvChannel < 0 && mPlaybackStatus == null) || (mPlaybackStatus == PlaybackStatus.ERROR)) {
             mRecordEvent?.let {
+                if (mRecoverStartRunnable != null) {
+                    //自动恢复正处在「STOP 已发、START 未发」的间隙，界面此时还显示播放中，
+                    //用户点的其实是暂停：不能把回放重新拉起来
+                    Liotc.d(TAG, "restartPlayback changePlayStatus 恢复间隙中的暂停，不重新拉起回放")
+                    mPauseIntent = true
+                    cancelPendingRecoverStart()
+                    stopPlayTime()
+                    return@let
+                }
+                //从暂停点续播：START 响应回来后会自动 seek 回暂停位置，
+                //否则设备会从文件开头重新推，进度条也会回到 0
+                if (mPauseIntent && mVideoTotalTime > 0 && mVideoPlayTime > 0) {
+                    isSeekTo = true
+                    mSeekTime = mVideoPlayTime
+                }
+                mPauseIntent = false
                 Liotc.d(TAG, "restartPlayback changePlayStatus 333")
                 mCamera.playback(
                     type = PlaybackStatus.START,
@@ -635,6 +736,7 @@ class PlaybackMonitor @JvmOverloads constructor(
                     duration = mRecordDuration,
                     index = mRecordIndex
                 )
+                mLastStartCmdAt = SystemClock.uptimeMillis()
             }
         }
     }
@@ -646,6 +748,8 @@ class PlaybackMonitor @JvmOverloads constructor(
         if (mAvChannel >= 0 && mPlaybackStatus == PlaybackStatus.PLAYING) {
             mRecordEvent?.let {
                 Liotc.d(TAG, "restartPlayback pause 111")
+                mPauseIntent = true
+                cancelPendingRecoverStart()
                 mCamera.playback(type = PlaybackStatus.PAUSE, time = it)
             }
         }
@@ -658,7 +762,9 @@ class PlaybackMonitor @JvmOverloads constructor(
         if (mAvChannel >= 0 && mPlaybackStatus == PlaybackStatus.PAUSE) {
             mRecordEvent?.let {
                 Liotc.d(TAG, "restartPlayback resume 111")
+                mPauseIntent = false
                 mCamera.playback(type = PlaybackStatus.PAUSE, time = it)
+                mLastPlayCmdAt = SystemClock.uptimeMillis()
             }
         }
     }
@@ -669,6 +775,7 @@ class PlaybackMonitor @JvmOverloads constructor(
                 Liotc.d(TAG, "restartPlayback seekTo 111")
                 AVAPIs.avClientCleanAudioBuf(mAvChannel)
                 mSeekTime = seekTime
+                mLastPlayCmdAt = SystemClock.uptimeMillis()
                 val percent = ((mSeekTime * 1.0 / mVideoTotalTime) * 100).toInt()
                 mCamera.playbackSeekToPercent(time = it, percent = percent)
             }
@@ -700,6 +807,7 @@ class PlaybackMonitor @JvmOverloads constructor(
                 Liotc.d(TAG, "restartPlayback seekTo 111")
                 AVAPIs.avClientCleanAudioBuf(mAvChannel)
                 mSeekTime = seekTime
+                mLastPlayCmdAt = SystemClock.uptimeMillis()
                 val percent = ((mSeekTime * 1.0 / mVideoTotalTime) * 100).toInt()
                 mCamera.playbackSeekToPercent(time = it, percent = percent)
             }
@@ -719,6 +827,7 @@ class PlaybackMonitor @JvmOverloads constructor(
     private fun stop() {
 //        if (mAvChannel >= 0 && mPlaybackStatus != PlaybackStatus.STOP) {
         Liotc.d(TAG, "restartPlayback stop mAvChannel=$mAvChannel")
+        stopPlaybackWatchdog()
         if (mAvChannel >= 0) {
             releaseAudio()
             Liotc.d(TAG, "stop1")
@@ -728,6 +837,9 @@ class PlaybackMonitor @JvmOverloads constructor(
                     Liotc.d(TAG, "stop 2")
                     Liotc.d("PlaybackMonitor", "receiveFrameDataTime stop playback")
                     mCamera.playback(type = PlaybackStatus.STOP, time = it)
+                    //记录 STOP 命令的发出情况，用于后续丢弃迟到的 STOP 响应
+                    mPendingStopResp++
+                    mLastStopCmdAt = SystemClock.uptimeMillis()
                 }
             }
             Liotc.d(TAG, "stop 3")
@@ -751,6 +863,19 @@ class PlaybackMonitor @JvmOverloads constructor(
         } else {
             mPlaybackStatus = null
         }
+    }
+
+    /**
+     * 判断收到的 STOP/END 响应是否属于已经废弃的旧会话：
+     * 发出 STOP 之后又重新发起了 START（重启回放），此时迟到的 STOP/END 响应不能再去影响当前会话
+     */
+    private fun isStaleStopResp(): Boolean {
+        if (mPendingStopResp <= 0) return false
+        if (SystemClock.uptimeMillis() - mLastStopCmdAt > STOP_RESP_VALID_MS) {
+            mPendingStopResp = 0
+            return false
+        }
+        return mLastStartCmdAt > mLastStopCmdAt
     }
 
     private fun startPlayTime() {
@@ -786,8 +911,169 @@ class PlaybackMonitor @JvmOverloads constructor(
         mPlayTimeJob = null
     }
 
+    /**
+     * 回放卡死看门狗。
+     * 设备侧（文件读失败、回放被中断）或链路异常时，设备只是停止推数据，
+     * 既不推帧也不发 STOP/END 响应，界面会一直停在最后一帧、进度条不动。
+     * 这里主动检测「播放中长时间没有新帧」，按情况收尾或从当前位置重新拉起回放。
+     */
+    private fun startPlaybackWatchdog() {
+        mLastFrameDataAt = SystemClock.uptimeMillis()
+        if (mWatchdogJob?.isActive == true) return
+        mWatchdogJob = GlobalScope.launch(Dispatchers.Main) {
+            while (isActive) {
+                runCatching { checkPlaybackStall() }
+                delay(1000L)
+            }
+        }
+    }
+
+    private fun stopPlaybackWatchdog() {
+        mWatchdogJob?.cancel()
+        mWatchdogJob = null
+        mLastFrameDataAt = 0L
+    }
+
+    private fun checkPlaybackStall() {
+        val now = SystemClock.uptimeMillis()
+        //非播放态（暂停/结束/切文件）不判定，顺便把基准时间推到现在
+        if (mPlaybackStatus != PlaybackStatus.PLAYING) {
+            mLastFrameDataAt = now
+            return
+        }
+        //用户已点暂停但 PAUSE 响应还没回来（设备卡死时可能永远不回）：既要停止判定，
+        //更不能自动恢复，否则会出现「已经暂停了画面又自己播起来」
+        if (mPauseIntent) {
+            mLastFrameDataAt = now
+            return
+        }
+        if (mLastFrameDataAt == 0L) {
+            mLastFrameDataAt = now
+            return
+        }
+        val silent = now - mLastFrameDataAt
+        if (silent < PLAYBACK_STALL_MS) {
+            //已经稳定出图：恢复计数清零，一段长录像里偶发多次卡死也能继续自愈
+            if (mRecoverCount > 0 && mLastRecoverAt > 0L &&
+                now - mLastRecoverAt >= PLAYBACK_RECOVER_COOLDOWN_MS
+            ) {
+                mRecoverCount = 0
+                mLastRecoverAt = 0L
+                Liotc.d(TAG, "回放已恢复正常，自动恢复计数清零")
+            }
+            return
+        }
+
+        //刚发过 START/SEEK/恢复命令：设备定位、重新打开文件本身就要几秒，这段时间不算卡死
+        val lastCmdAt = maxOf(mLastStartCmdAt, mLastPlayCmdAt, mLastStopCmdAt)
+        if (lastCmdAt > 0L && now - lastCmdAt < PLAYBACK_STALL_MS) return
+
+        //已经播到结尾附近：设备不再推数据属于正常结束（部分设备不回复 END 响应）
+        if (mVideoTotalTime > 0 && mVideoPlayTime >= mVideoTotalTime - PLAYBACK_END_TOLERANCE_MS) {
+            Liotc.d(TAG, "回放数据停止 silent=${silent}ms，已在结尾，按 END 处理")
+            finishAsEnd()
+            return
+        }
+
+        if (now - mLastRecoverAt < PLAYBACK_RECOVER_COOLDOWN_MS && mLastRecoverAt > 0L) return
+
+        if (mRecoverCount >= PLAYBACK_RECOVER_MAX || mAvChannel < 0) {
+            Liotc.e(
+                TAG,
+                "回放卡死 silent=${silent}ms progress=${mVideoPlayTime}/${mVideoTotalTime} " +
+                        "recoverCount=${mRecoverCount}，上报错误"
+            )
+            mPlaybackStatus = PlaybackStatus.ERROR
+            mOnPlaybackCallback?.onPlayBackStatus(
+                PlaybackStatus.ERROR,
+                mVideoTotalTime,
+                mVideoPlayTime
+            )
+            stopPlaybackWatchdog()
+            stopPlayTime()
+            return
+        }
+
+        mRecoverCount++
+        mLastRecoverAt = now
+        //避免冷却期间重复触发
+        mLastFrameDataAt = now
+        Liotc.d(
+            TAG,
+            "回放卡死 silent=${silent}ms progress=${mVideoPlayTime}/${mVideoTotalTime} " +
+                    "第${mRecoverCount}次自动恢复"
+        )
+        recoverPlayback()
+    }
+
+    /**取消自动恢复里还没发出的 START（用户点了暂停、离开页面、或重新发起播放时）*/
+    private fun cancelPendingRecoverStart() {
+        mRecoverStartRunnable?.let {
+            handler.removeCallbacks(it)
+            Liotc.d(TAG, "restartPlayback 取消待发送的自动恢复 START")
+        }
+        mRecoverStartRunnable = null
+    }
+
+    /**
+     * 从当前进度重新拉起回放：先发 STOP 复位设备侧状态，再发 START，
+     * START 响应回来后会按 [mSeekTime] 自动 seek 回原位置
+     */
+    private fun recoverPlayback() {
+        val event = mRecordEvent ?: return
+        val resumeTime = mVideoPlayTime.coerceIn(0, if (mVideoTotalTime > 0) mVideoTotalTime else Int.MAX_VALUE)
+        if (mAvChannel >= 0) {
+            runCatching { AVAPIs.avClientCleanAudioBuf(mAvChannel) }
+        }
+        isSeekTo = true
+        mSeekTime = resumeTime
+        //标记这次 STOP 是恢复流程自己发的，它的响应不能当成播放结束
+        mRecoveringStopResp = true
+        mCamera.playback(type = PlaybackStatus.STOP, time = event)
+        mPendingStopResp++
+        mLastStopCmdAt = SystemClock.uptimeMillis()
+        cancelPendingRecoverStart()
+        val startRunnable = Runnable {
+            mRecoverStartRunnable = null
+            //STOP 已经发出去了，这期间用户可能点了暂停：不能再把回放拉起来
+            if (mPauseIntent || mPlaybackStatus == PlaybackStatus.PAUSE) {
+                Liotc.d(TAG, "restartPlayback 自动恢复已被用户暂停，不再重启回放")
+                return@Runnable
+            }
+            mPlaybackStatus = PlaybackStatus.PLAYING
+            mCamera.playback(
+                type = PlaybackStatus.START,
+                time = event,
+                duration = mRecordDuration,
+                index = mRecordIndex
+            )
+            mLastStartCmdAt = SystemClock.uptimeMillis()
+        }
+        mRecoverStartRunnable = startRunnable
+        handler.postDelayed(startRunnable, 400L)
+    }
+
+    /**按播放结束处理（设备没有回 END 响应时兜底），进度补满*/
+    private fun finishAsEnd() {
+        if (mVideoTotalTime > 0) {
+            mVideoPlayTime = mVideoTotalTime
+        }
+        mPlaybackStatus = PlaybackStatus.END
+        mOnPlaybackCallback?.onPlayBackStatus(
+            PlaybackStatus.END,
+            mVideoTotalTime,
+            mVideoPlayTime
+        )
+        stopPlaybackWatchdog()
+        stopPlayTime()
+        stop()
+    }
+
     /**解绑Camera*/
     fun unAttachCamera() {
+        stopPlaybackWatchdog()
+        cancelPendingRecoverStart()
+        mPauseIntent = false
         mAvChannel = -1
 
         mCamera?.unregisterSessionChannelCallback(this)
@@ -991,6 +1277,9 @@ class PlaybackMonitor @JvmOverloads constructor(
 
 
     fun onStop() {
+        //页面不可见：别再偷偷把回放重新拉起来
+        cancelPendingRecoverStart()
+        mPauseIntent = false
         if (isRecording) {
             stopRecord()
         }
@@ -1003,6 +1292,8 @@ class PlaybackMonitor @JvmOverloads constructor(
         newRecordEvent = null
         newRecordEventDuration = 0
         newRecordEventIndex = 0
+        mPauseIntent = false
+        cancelPendingRecoverStart()
         handler.removeCallbacksAndMessages(null)
         Liotc.d("PlaybackMonitor", "onDestroy")
         if (isRecording) {
@@ -1379,53 +1670,48 @@ class PlaybackMonitor @JvmOverloads constructor(
     }
 
     override fun receiveFrameDataTime(time: Long) {
-        if (userDeviceStatusBarTime) {
+        //先记录收帧时刻：卡死检测与进度换算方式无关，任何时候收到帧都要刷新
+        mLastFrameDataAt = SystemClock.uptimeMillis()
+        if (!userDeviceStatusBarTime) return
+        //部分帧不带设备时间（time 为 0），如果拿它当基准，之后的进度会全部算错
+        if (time <= 0L) return
 
-            if (mRecordEvent == null) {
-                if (firstStatusBarTime == -1L) {
-                    Liotc.d("PlaybackMonitor", "receiveFrameDataTime --------------")
-                    firstStatusBarTime = time
-                    mCurrentDeviceStatusBar = 0
-                }
-            } else {
-                if (firstStatusBarTime == -1L) {
-                    val startTime = (mRecordEvent?.time ?: 0L) * 1000
-                    Liotc.d(
-                        "PlaybackMonitor",
-                        "receiveFrameDataTime --------------time=${time}   startTime=${startTime}"
-                    )
-                    firstStatusBarTime = if (time == 0L) time else startTime
-                    mCurrentDeviceStatusBar = 0
-                }
-            }
-
+        if (firstStatusBarTime == -1L) {
+            //回放：以录像起始时间(ms)为基准；没有录像信息时退化为用首帧时间
+            val startTime = (mRecordEvent?.time ?: 0L) * 1000
+            firstStatusBarTime = if (startTime > 0L) startTime else time
+            mCurrentDeviceStatusBar = 0
             Liotc.d(
                 "PlaybackMonitor",
-                "receiveFrameDataTime time=$time   firstStatusBarTime=$firstStatusBarTime"
+                "receiveFrameDataTime 建立基准 time=$time  firstStatusBarTime=$firstStatusBarTime"
             )
+        }
 
+        val totalTime = if (mVideoTotalTime > 0) mVideoTotalTime.toLong() else 0L
+        var playTime = if (isNewTimeDuration) time else time - firstStatusBarTime
 
+        //设备时间戳异常（相对/绝对时间混用、校时跳变、切换文件）：重新对齐，且不能把这一帧当成进度上报，
+        //否则进度条会被 SeekBar 钳到 max（表现为跳到末尾）或者变成负数
+        if (playTime < 0 || (totalTime > 0 && playTime > totalTime + PROGRESS_JUMP_TOLERANCE_MS)) {
+            val keepTime =
+                if (totalTime > 0) mVideoPlayTime.coerceIn(0, totalTime.toInt()) else mVideoPlayTime
+            firstStatusBarTime = time - keepTime
+            playTime = keepTime.toLong()
+            Liotc.d(
+                "PlaybackMonitor",
+                "receiveFrameDataTime 时间戳跳变 time=$time  playTime=$playTime  firstStatusBarTime=$firstStatusBarTime"
+            )
+        }
 
-            if (firstStatusBarTime == -1L) {
-                firstStatusBarTime = time
-                mCurrentDeviceStatusBar = 0
-            } else {
-                mCurrentDeviceStatusBar = (time - firstStatusBarTime).toInt()
-            }
-            if (isNewTimeDuration) {
-                mCurrentDeviceStatusBar = time.toInt()
-            }
-            mVideoPlayTime = mCurrentDeviceStatusBar
-            if (meoofRecord) {
-                if (mPlaybackStatus == PlaybackStatus.PLAYING) {
-                    mOnPlaybackCallback?.onPlayBackStatus(
-                        mPlaybackStatus,
-                        mVideoTotalTime,
-                        mCurrentDeviceStatusBar
-                    )
-                }
-            }
-
+        mCurrentDeviceStatusBar =
+            (if (totalTime > 0) playTime.coerceIn(0L, totalTime) else playTime.coerceAtLeast(0L)).toInt()
+        mVideoPlayTime = mCurrentDeviceStatusBar
+        if (meoofRecord && mPlaybackStatus == PlaybackStatus.PLAYING) {
+            mOnPlaybackCallback?.onPlayBackStatus(
+                mPlaybackStatus,
+                mVideoTotalTime,
+                mCurrentDeviceStatusBar
+            )
         }
     }
 
@@ -1464,6 +1750,11 @@ class PlaybackMonitor @JvmOverloads constructor(
                     "PlaybackMonitor",
                     "--------IOTYPE_USER_IPCAM_RECORD_PLAYCONTROL_RESP type=${playback?.type},${mOnPlaybackCallback == null},channel=${playback?.channel}"
                 )
+                Liotc.d(
+                    "PlaybackMonitor",
+                    "JKVideo--------IOTYPE_USER_IPCAM_RECORD_PLAYCONTROL_RESP type=${playback?.type},${mOnPlaybackCallback == null},channel=${playback?.channel}"
+                )
+
 
                 when (playback?.type) {
                     PlaybackStatus.START -> {
@@ -1472,20 +1763,24 @@ class PlaybackMonitor @JvmOverloads constructor(
                         } else {
                             playback.time / 1000
                         }
-                        mVideoPlayTime = if (userDeviceStatusBarTime) mCurrentDeviceStatusBar else 0
+                        //新的回放会话：进度从 0（或本次 seek 的目标位置）开始，
+                        //不能沿用上一次会话残留的 mCurrentDeviceStatusBar，否则进度条会跳回旧位置
+                        mVideoPlayTime = if (isSeekTo && mSeekTime > 0) mSeekTime else 0
+                        mCurrentDeviceStatusBar = 0
+                        firstStatusBarTime = -1L
                         mPlaybackStatus = PlaybackStatus.START
                         mOnPlaybackCallback?.onPlayBackStatus(
                             mPlaybackStatus,
                             mVideoTotalTime,
                             mVideoPlayTime
                         )
-                        firstStatusBarTime = -1L
-                        mCurrentDeviceStatusBar = 0
                         if (playback.channel in 0..31) {
                             mAvChannel = playback.channel
                             startShow()
                             mPlaybackStatus = PlaybackStatus.PLAYING
                             startPlayTime()
+                            //卡死看门狗：设备不再推数据时能把回放重新拉起来
+                            startPlaybackWatchdog()
                             if (isSeekTo && mSeekTime > 0) {
                                 seekTo(mSeekTime)
                             }
@@ -1500,10 +1795,13 @@ class PlaybackMonitor @JvmOverloads constructor(
 
                     PlaybackStatus.PAUSE -> {
                         if (mPlaybackStatus == PlaybackStatus.PAUSE) {
+                            mPauseIntent = false
                             mPlaybackStatus = PlaybackStatus.PLAYING
                             startPlayTime()
                             renderJob()
                         } else {
+                            mPauseIntent = true
+                            cancelPendingRecoverStart()
                             isRunning = false
                             mPlaybackStatus = PlaybackStatus.PAUSE
                             stopPlayTime()
@@ -1521,20 +1819,44 @@ class PlaybackMonitor @JvmOverloads constructor(
                     PlaybackStatus.STOP -> {
                         Liotc.d(TAG, "restartPlayback receiveIOCtrlData stop")
                         Liotc.d("PlaybackMonitor", "receiveFrameDataTime resp stop play")
+                        //迟到的 STOP 响应（属于已经重启掉的旧会话）：直接丢弃，
+                        //否则会把刚启动的新回放 stop 掉，表现为画面卡住、进度条乱跳
+                        if (isStaleStopResp()) {
+                            mPendingStopResp--
+                            Liotc.d(TAG, "restartPlayback 丢弃旧会话的 STOP 响应")
+                            return
+                        }
+                        //是否是我们自动恢复时自己发出的 STOP：
+                        //这条响应只做内部清理，不能回调 STOP（界面会当成播放结束、进度条跳到末尾），
+                        //紧随其后的 START 响应会把回放重新拉起来
+                        val isRecoverStop = mRecoveringStopResp &&
+                                SystemClock.uptimeMillis() - mLastStopCmdAt <= RECOVER_STOP_RESP_VALID_MS
+                        mRecoveringStopResp = false
                         isRunning = false
                         stopPlayTime()
-                        stop()
+                        //先置位，避免 stop() 内部再发一次 STOP 命令（会产生又一个迟到的 STOP 响应）
                         mPlaybackStatus = PlaybackStatus.STOP
-                        mOnPlaybackCallback?.onPlayBackStatus(
-                            mPlaybackStatus,
-                            mVideoTotalTime,
-                            mVideoPlayTime
-                        )
+                        stop()
+                        if (isRecoverStop) {
+                            Liotc.d(TAG, "restartPlayback 自动恢复的 STOP 响应：不回调结束状态")
+                        } else {
+                            mOnPlaybackCallback?.onPlayBackStatus(
+                                mPlaybackStatus,
+                                mVideoTotalTime,
+                                mVideoPlayTime
+                            )
+                        }
                         mPlaybackStatus = null
                     }
 
                     PlaybackStatus.END -> {
                         Liotc.d(TAG, "restartPlayback receiveIOCtrlData end stop")
+                        //同上：重启回放期间收到的 END 同样是旧会话的残留
+                        if (isStaleStopResp()) {
+                            mPendingStopResp = 0
+                            Liotc.d(TAG, "restartPlayback 丢弃旧会话的 END 响应")
+                            return
+                        }
                         mPlaybackStatus = PlaybackStatus.END
                         mOnPlaybackCallback?.onPlayBackStatus(
                             mPlaybackStatus,

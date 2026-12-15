@@ -91,6 +91,20 @@ com.ingenic.a.b.a(object : com.ingenic.api.InitLibrary {
 | `void free()` | 销毁 | `Java_com_android_aec_util_WebRtcUtil_free` |
 | `int bufferFarendAndProcess(byte[] far, byte[] near, byte[] out, int size, int delay, int unused, float farVol, float nearVol)` | 消回声，返回处理字节数 | `Java_com_android_aec_util_WebRtcUtil_bufferFarendAndProcess` |
 
+## 多实例 JNI（多路双向语音）
+
+除兼容旧的单例契约外，`libjk_aec.so` 还导出 per-instance 接口，供多路双向语音并发使用
+（Java 声明：`tutk/src/main/java/com/jkapp/aec/JkAec.java`，封装：`AecProcessor.kt`）：
+
+| Java 方法 | 描述 | 本库符号 |
+|---|---|---|
+| `long nativeCreate(int sampleRate)` | 创建实例（8000/16000/48000） | `Java_com_jkapp_aec_JkAec_nativeCreate` |
+| `int nativeProcess(long h, byte[] far, byte[] near, byte[] out, int size, int delayMs, float farVol, float nearVol)` | 处理一帧，`size` 须为 10ms 整数倍 | `Java_com_jkapp_aec_JkAec_nativeProcess` |
+| `void nativeDestroy(long h)` | 销毁实例 | `Java_com_jkapp_aec_JkAec_nativeDestroy` |
+
+调用方（`AecProcessor`）负责远端参考的环形缓冲、10ms 帧对齐与配对深度控制；
+每个通道一个句柄，互不影响。
+
 ## C ABI
 
 ```c

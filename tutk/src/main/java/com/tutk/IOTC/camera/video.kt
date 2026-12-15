@@ -21,7 +21,7 @@ import java.nio.ByteBuffer
 // 日志开关 & 追帧阈值
 // ===========================================================================
 
-fun initVideoDebug(debug: Boolean){
+fun initVideoDebug(debug: Boolean) {
     VIDEO_DEBUG = debug
 }
 
@@ -33,7 +33,7 @@ fun initVideoDebug(debug: Boolean){
  * 宿主若以 release aar 方式依赖、又想在 debug 包看日志，
  * 可在 Application.onCreate 里调用 [initVideoDebug] 显式打开。
  */
-internal var VIDEO_DEBUG: Boolean = false
+internal var VIDEO_DEBUG: Boolean = true
 
 private const val LOG_TAG = "JKVideo"
 
@@ -376,7 +376,7 @@ class RecvVideoJob(
 
     private fun requestIFrame() {
         if (isRunning && getAvIndex() >= 0) {
-            d("发送511命令")
+            d("JKVideo 发送511命令")
             avChannel?.IOCtrlQueue?.Enqueue(
                 getAvIndex(),
                 511,
@@ -454,7 +454,7 @@ class RecvVideoJob(
         mNoFramIndex = 0
 
         if (isRunning && getAvIndex() >= 0) {
-            d("发送511命令")
+            d("JKVideo 发送511命令 222")
             avChannel?.IOCtrlQueue?.Enqueue(
                 getAvIndex(),
                 511,
@@ -483,7 +483,12 @@ class RecvVideoJob(
             if (avChannel?.requestCatchUp == true) {
                 avChannel?.requestCatchUp = false
                 val nowUp = SystemClock.uptimeMillis()
-                if (nowUp - nLastCatchUpAt >= CATCH_UP_MIN_INTERVAL_MS) {
+                //回放模式不能发 511、也不能清 SDK 视频缓冲：
+                //回放流是设备按文件顺序推送的，511 会让设备重新编码/打断回放，
+                //清缓冲会丢掉还没播放的文件数据，实测表现为画面卡死在某一帧
+                if (avChannel?.playMode != PlayMode.PLAY_BACK &&
+                    nowUp - nLastCatchUpAt >= CATCH_UP_MIN_INTERVAL_MS
+                ) {
                     nLastCatchUpAt = nowUp
                     d(VideoQualityTrace.prefix() + "catch up: request I frame + clean sdk video buf")
                     requestIFrame()
@@ -531,7 +536,8 @@ class RecvVideoJob(
                     "recv fps=${nFrmCount - nLastFrmCountLog}" +
                             " queue=${avChannel?.VideoFrameQueue?.mSize}" +
                             " incomplete=$nIncompleteFrmCount online=$nOnlineNumber" +
-                            " codec=$nCodecId bps=$bitRate"
+                            " codec=$nCodecId bps=$bitRate noData=$nNoDataCount" +
+                            " mode=${avChannel?.playMode} avIndex=${getAvIndex()}"
                 )
                 nLastFrmCountLog = nFrmCount
                 avChannel?.videoFPS = 0
@@ -545,6 +551,12 @@ class RecvVideoJob(
                 getAvIndex(), buf, buf.size, outBufSize, outFrmSize, pFrmInfoBuf,
                 pFrmInfoBuf.size, outFrmInfoBufSize, pFrmNo
             )
+//            d(
+//                "recv nReadSize=${nReadSize}" +
+//                        " channel=${avChannel?.mChannel}" +
+//                        " avIndex=${getAvIndex()}" +
+//                        " mode=${avChannel?.playMode}"
+//            )
             when {
                 nReadSize >= 0 -> {
                     avChannel?.videoBPS = (avChannel?.videoBPS ?: 0) + outBufSize[0]
@@ -748,6 +760,7 @@ class RecvVideoJob(
                             if (isRunning && getAvIndex() >= 0 && mSID >= 0
                                 && nCodecId != AVFrame.MEDIA_CODEC_VIDEO_MJPEG
                             ) {
+                                d("JKVideo send 511 mNoFramIndex=${mNoFramIndex}")
                                 avChannel?.IOCtrlQueue?.Enqueue(
                                     getAvIndex(), 511,
                                     Packet.intToByteArray_Little(0)
@@ -840,7 +853,7 @@ class RecvVideoJob(
     }
 
     private fun cleanup() {
-        d("recv cleanup")
+        d("JKVideo recv cleanup")
         isRunning = false
 
         avChannel?.VideoFrameQueue?.removeAll()
@@ -853,7 +866,7 @@ class RecvVideoJob(
             AVAPIs.avClientCleanLocalVideoBuf(getAvIndex())
         }
 
-        d("recv cleanup done")
+        d("JKVideo recv cleanup done")
         Handler(Looper.getMainLooper()).post { dispatcher.release() }
     }
 
@@ -1040,7 +1053,7 @@ class DecodeVideoJob(
                 }
                 // 队列里的帧都在同一个 GOP 内（没有 I 帧可跳）：
                 // 这里绝不能「边丢边等
-            // I 帧」——那会让画面定格整整一个 GOP（数秒），
+                // I 帧」——那会让画面定格整整一个 GOP（数秒），
                 // 比多看几百毫秒的旧画面卡得多。按正常流程快速解码即可，
                 // 节奏控制已经保证有积压时不 sleep，队列会自然被抽干。
             }
@@ -1254,7 +1267,11 @@ class DecodeVideoJob(
                         // 单帧晚到几百毫秒是网络抖动，会自己恢复；
                         // 一超阈值就发 511，设备要重编码 I 帧并停推 2~3s，
                         // 等于把一次短暂抖动放大成数秒卡顿（实测延迟 900ms → 1500ms）。
-                        if (arrLagViolationSince != 0L &&
+                        //回放模式下 frameTs 是「录像时间」，和本地到达时刻没有可比性，
+                        //offset 会被文件内容和推送节奏带偏；误判成延迟后发的 511 会打断设备侧回放，
+                        //所以回放只做本地节奏控制，不做延迟追帧
+                        if (avChannel?.playMode != PlayMode.PLAY_BACK &&
+                            arrLagViolationSince != 0L &&
                             now - arrLagViolationSince >= ARR_CATCHUP_SUSTAIN_MS &&
                             now - lastArrLagCatchUpAt >= ARR_CATCHUP_COOLDOWN_MS
                         ) {
@@ -1558,6 +1575,10 @@ internal object LocalRecordHelper {
     @Volatile
     private var isSetAudioEnvironment = false
 
+    private var lastEnvSampleRate = -1
+    private var lastEnvChannel = -1
+    private var lastEnvDatabits = -1
+
     internal fun isRecordingOwner(avChannel: AVChannel?): Boolean {
         if (!recording || avChannel == null) return false
         return mAvChannel?.get() === avChannel
@@ -1714,10 +1735,18 @@ internal object LocalRecordHelper {
     }
 
     internal fun setAudioEnvironment(samplerate: Int, channel: Int, databits: Int) {
-        if (recording && !isSetAudioEnvironment) {
-            isSetAudioEnvironment = true
-            mLocalRecord.setAudioEnvironment(samplerate, channel, databits)
-        }
+        if (!recording) return
+        val unchanged = samplerate == lastEnvSampleRate &&
+                channel == lastEnvChannel && databits == lastEnvDatabits
+        // isSetAudioEnvironment 每次开始录像都会复位，但本对象的 lastEnv* 不会复位。
+        // 若仅按"格式变化"判断，先看画面再点录像时格式没变，就会一直不设置，
+        // 1s 后 LocalRecording 认为没有音频环境而不建音轨（录出的文件没有声音）。
+        if (unchanged && isSetAudioEnvironment) return
+        isSetAudioEnvironment = true
+        lastEnvSampleRate = samplerate
+        lastEnvChannel = channel
+        lastEnvDatabits = databits
+        mLocalRecord.setAudioEnvironment(samplerate, channel, databits)
     }
 
     internal fun recodeAudioFrame(data: ByteArray?, size: Int, length: Int) {

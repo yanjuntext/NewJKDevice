@@ -1,6 +1,7 @@
 # 构建 libjk_aec.so（自包含 AEC 库）
 add_library(jk_aec SHARED
     jk_aec_jni.cpp
+    jk_aec_instance_jni.cpp
     ${JK_AEC_CORE_SRC}
 )
 

@@ -88,7 +88,6 @@
 -keep class com.qxt.yuv420.LibyuvUtils { *; }
 -keep class com.encoder.util.EncSpeex { *; }
 -keep class com.decoder.util.** { *; }
--keep class com.tutk.libSLC.AcousticEchoCanceler { *; }
 -keep class com.video.decode.MultiDeviceDecoder { *; }
 
 # ---------- WebRTC/AEC 桥接层 ----------

@@ -9,7 +9,7 @@ import android.media.AudioRecord;
 import android.media.AudioTrack;
 import android.os.Environment;
 
-import com.android.aec.util.WebRtcUtil;
+import com.jkapp.aec.JkAec;
 import com.ingenic.api.AudioFrame;
 import com.ingenic.api.Frequency;
 import com.ingenic.api.OnTSUpdateListener;
@@ -59,6 +59,10 @@ public class a implements AudioManager.OnAudioFocusChangeListener {
     private MyReceiver F;
     long a;
     long b;
+    /** 本实例独占的 AEC 句柄（libjk_aec.so），0 表示不可用。 */
+    private long aecHandle = 0L;
+    /** 实例级锁：播放/录制线程的 wait/notify 必须隔离，否则多实例互相踩。 */
+    private final Object lock = new Object();
 
     private OnRecordVolumeListener onRecordVolumeListener;
 
@@ -66,8 +70,15 @@ public class a implements AudioManager.OnAudioFocusChangeListener {
         this.c = var1;
         this.g = var3.value();
         this.f = 160;
+        // 兼容：jar 内其它路径若先触发 WebRtcUtil 类加载，仍会走 libjk_aec.so
         JkAecLoader.install();
-        WebRtcUtil.init((long) this.g);
+        // 本实例独占 AEC 句柄（取代全局单例 WebRtcUtil.init），支持多路 PCM 双向并发
+        try {
+            this.aecHandle = JkAec.nativeCreate(this.g);
+        } catch (Throwable var5) {
+            this.aecHandle = 0L;
+            com.android.aec.util.a.c(e, "AEC create failed: " + var5.getMessage());
+        }
         this.A = var2;
         this.r = var4;
         this.o = new c(var3.value() * 4, this.r);
@@ -204,7 +215,11 @@ public class a implements AudioManager.OnAudioFocusChangeListener {
             this.F = null;
         }
 
-        WebRtcUtil.free();
+        if (this.aecHandle != 0L) {
+            JkAec.nativeDestroy(this.aecHandle);
+            this.aecHandle = 0L;
+        }
+
         com.ingenic.c.a.a().d();
     }
 
@@ -313,12 +328,10 @@ public class a implements AudioManager.OnAudioFocusChangeListener {
                                         a.this.u.play();
                                     }
 
-                                    Class var6;
                                     if (a.this.t && a.this.n) {
-                                        var6 = com.ingenic.b.a.class;
-                                        synchronized (com.ingenic.b.a.class) {
+                                        synchronized (a.this.lock) {
                                             while (!a.this.s && a.this.n) {
-                                                com.ingenic.b.a.class.wait();
+                                                a.this.lock.wait();
                                             }
                                         }
 
@@ -326,10 +339,9 @@ public class a implements AudioManager.OnAudioFocusChangeListener {
                                     }
 
                                     if (a.this.w || a.this.z) {
-                                        var6 = com.ingenic.b.a.class;
-                                        synchronized (com.ingenic.b.a.class) {
+                                        synchronized (a.this.lock) {
                                             while ((a.this.w || a.this.z) && a.this.n) {
-                                                com.ingenic.b.a.class.wait();
+                                                a.this.lock.wait();
                                             }
                                         }
 
@@ -388,10 +400,9 @@ public class a implements AudioManager.OnAudioFocusChangeListener {
                             }
 
                             byte[] var6 = new byte[a.this.r];
-                            Class var7 = com.ingenic.b.a.class;
-                            synchronized (com.ingenic.b.a.class) {
+                            synchronized (a.this.lock) {
                                 a.this.s = true;
-                                com.ingenic.b.a.class.notify();
+                                a.this.lock.notify();
                             }
 
                             while ((a.this.E ? a.this.y : a.this.x) <= 5) {
@@ -425,14 +436,13 @@ public class a implements AudioManager.OnAudioFocusChangeListener {
                                             byte[] var40 = a.this.p.c();
                                             if (var40 == null) {
                                                 a.this.w = true;
-                                                Class var15 = com.ingenic.b.a.class;
-                                                synchronized (com.ingenic.b.a.class) {
+                                                synchronized (a.this.lock) {
                                                     var40 = new byte[a.this.r];
 
                                                     for (int var16 = 0; var16 < a.this.f / 50 + 3; ++var16) {
                                                         int size = a.this.v.read(var1, 0, a.this.r);
 
-                                                        WebRtcUtil.bufferFarendAndProcess(var40, var1, var6, a.this.r, a.this.f, 0, a.this.B, a.this.C);
+                                                        a.this.processAec(var40, var1, var6);
                                                         if (a.this.l) {
                                                             a.this.q.a(var6, var6.length);
                                                         }
@@ -492,7 +502,7 @@ public class a implements AudioManager.OnAudioFocusChangeListener {
                                                         a.this.z = false;
                                                     }
 
-                                                    com.ingenic.b.a.class.notify();
+                                                    a.this.lock.notify();
                                                 }
 
                                                 Thread.sleep(100L);
@@ -508,7 +518,7 @@ public class a implements AudioManager.OnAudioFocusChangeListener {
                                                 }
 
                                                 if (a.this.k) {
-                                                    WebRtcUtil.bufferFarendAndProcess(var40, var1, var6, a.this.r, a.this.f, 0, a.this.B, a.this.C);
+                                                    a.this.processAec(var40, var1, var6);
                                                 } else {
                                                     System.arraycopy(var1, 0, var6, 0, var6.length);
                                                 }
@@ -583,9 +593,8 @@ public class a implements AudioManager.OnAudioFocusChangeListener {
                                         var4.printStackTrace();
                                     }
 
-                                    Class var1 = com.ingenic.b.a.class;
-                                    synchronized (com.ingenic.b.a.class) {
-                                        com.ingenic.b.a.class.notifyAll();
+                                    synchronized (a.this.lock) {
+                                        a.this.lock.notifyAll();
                                     }
                                 }
                             }
@@ -621,6 +630,26 @@ public class a implements AudioManager.OnAudioFocusChangeListener {
 
     public AudioRecord getAudioRecord() {
         return this.v;
+    }
+
+    /**
+     * 用本实例的 AEC 句柄处理一帧：far 为远端参考，near 为麦克风采集，out 为输出。
+     * 句柄不可用或 native 处理失败时直通 near，保证上行语音不中断。
+     */
+    private void processAec(byte[] far, byte[] near, byte[] out) {
+        final int size = this.r;
+        if (this.aecHandle != 0L) {
+            int rc;
+            try {
+                rc = JkAec.nativeProcess(this.aecHandle, far, near, out, size, this.f, this.B, this.C);
+            } catch (Throwable t) {
+                rc = -1;
+            }
+            if (rc > 0) {
+                return;
+            }
+        }
+        System.arraycopy(near, 0, out, 0, Math.min(size, Math.min(near.length, out.length)));
     }
 
     private double calVoice(byte[] buff, int size) {

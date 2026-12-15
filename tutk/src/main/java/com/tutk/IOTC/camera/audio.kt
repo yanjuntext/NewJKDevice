@@ -16,6 +16,54 @@ import java.lang.ref.WeakReference
 private const val TAG_RECV = "RecvAudioJob"
 private const val TAG_SEND = "SendAudioJob"
 
+// ---------------------------------------------------------------------------
+// 【临时诊断】定位"双向对讲开启后监听音量变小"：确认结论后整段删除即可
+// 过滤方式：adb logcat -s AudioDiag
+// ---------------------------------------------------------------------------
+private const val AUDIO_DIAG = true
+private const val TAG_DIAG = "AudioDiag"
+
+internal object AudioDiag {
+
+    /** 打印当前音频环境：模式、两路音量档、外放/蓝牙状态、输出设备列表 */
+    fun env(where: String, ctx: Context?, extra: String = "") {
+        if (!AUDIO_DIAG) return
+        val am = ctx?.applicationContext?.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        if (am == null) {
+            Log.d(TAG_DIAG, "$where am=null $extra")
+            return
+        }
+        val outs = runCatching {
+            am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).joinToString(",") { it.type.toString() }
+        }.getOrDefault("n/a")
+        Log.d(
+            TAG_DIAG,
+            "$where mode=${am.mode}" +
+                " music=${am.getStreamVolume(AudioManager.STREAM_MUSIC)}" +
+                "/${am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)}" +
+                " voice=${am.getStreamVolume(AudioManager.STREAM_VOICE_CALL)}" +
+                "/${am.getStreamMaxVolume(AudioManager.STREAM_VOICE_CALL)}" +
+                " spk=${am.isSpeakerphoneOn} sco=${am.isBluetoothScoOn}" +
+                " outs=[$outs] $extra"
+        )
+    }
+
+    /** 打印播放 AudioTrack 的实际参数与当前音量 */
+    fun track(where: String, track: AudioTrack?, rate: Int, chCfg: Int, fmt: Int, bufBytes: Int) {
+        if (!AUDIO_DIAG) return
+        Log.d(
+            TAG_DIAG,
+            "$where rate=$rate chCfg=$chCfg fmt=$fmt buf=$bufBytes" +
+                " state=${track?.state} playState=${track?.playState}"
+        )
+    }
+
+    fun note(where: String, extra: String) {
+        if (!AUDIO_DIAG) return
+        Log.d(TAG_DIAG, "$where $extra")
+    }
+}
+
 /** PCM 20ms @ 8kHz/16bit/mono 的字节数 */
 private const val PCM_FRAME_20MS_BYTES = 800
 /** G711 20ms @ 8kHz 的字节数（320 samples * 1 byte） */
@@ -112,6 +160,57 @@ class RecvAudioJob(
     private var mPlayMode: Int = Camera.AUDIORECORD_LIVEMODE
     private var mContext: WeakReference<Context?>? = null
     private var mLastVoiceType: VoiceType? = null
+
+    // 【临时诊断】按"监听/对讲"分组累计送入播放器的 PCM 幅度（16bit LE）
+    private val diagLock = Any()
+    private var diagSumSq = 0.0
+    private var diagSamples = 0L
+    private var diagPeak = 0
+    private var diagSumSqTalk = 0.0
+    private var diagSamplesTalk = 0L
+    private var diagPeakTalk = 0
+
+    private fun diagPcm(data: ByteArray, size: Int, talk: Boolean) {
+        if (!AUDIO_DIAG || size < 2) return
+        var i = 0
+        var sum = 0.0
+        var peak = 0
+        val end = size - 1
+        while (i < end) {
+            val s = ((data[i].toInt() and 0xFF) or (data[i + 1].toInt() shl 8)).toShort().toInt()
+            sum += s.toDouble() * s
+            val a = if (s < 0) -s else s
+            if (a > peak) peak = a
+            i += 2
+        }
+        val n = size / 2
+        synchronized(diagLock) {
+            if (talk) {
+                diagSumSqTalk += sum
+                diagSamplesTalk += n
+                if (peak > diagPeakTalk) diagPeakTalk = peak
+            } else {
+                diagSumSq += sum
+                diagSamples += n
+                if (peak > diagPeak) diagPeak = peak
+            }
+        }
+    }
+
+    /** 取出并清零累计值：监听/对讲两组的 RMS 与峰值可直接对比 */
+    private fun diagTakePcmStats(): String = synchronized(diagLock) {
+        val rmsL = if (diagSamples > 0) kotlin.math.sqrt(diagSumSq / diagSamples) else 0.0
+        val rmsT = if (diagSamplesTalk > 0) kotlin.math.sqrt(diagSumSqTalk / diagSamplesTalk) else 0.0
+        val s = "pcmListen[rms=${rmsL.toInt()} peak=$diagPeak n=$diagSamples]" +
+            " pcmTalk[rms=${rmsT.toInt()} peak=$diagPeakTalk n=$diagSamplesTalk]"
+        diagSumSq = 0.0
+        diagSamples = 0
+        diagPeak = 0
+        diagSumSqTalk = 0.0
+        diagSamplesTalk = 0
+        diagPeakTalk = 0
+        s
+    }
 
     private var scope: CoroutineScope? = null
     private var runJob: Job? = null
@@ -225,10 +324,9 @@ class RecvAudioJob(
         var lastPcmTime = 0L
         var audioChannel = -1
         var audioDatabits = -1
-        var lastEnvSampleRate = -1
-        var lastEnvChannel = -1
-        var lastEnvBits = -1
         var lastListenerStatus: Boolean? = null
+        // 【临时诊断】周期性打点的上次时间
+        var lastDiagAt = 0L
         var lastAudioPlaybackTimeStamp = 0L
         var firstAudioTimestamp = 0L
         var firstAudioLocalTime = 0L
@@ -249,6 +347,19 @@ class RecvAudioJob(
             if (lastListenerStatus != playing) {
                 lastListenerStatus = playing
                 dispatcher.onListenerStatus(playing)
+            }
+
+            // 【临时诊断】每 2s 打一次：窗口越短，监听/对讲切换瞬间的幅度跳变越容易看出来
+            if (AUDIO_DIAG && SystemClock.uptimeMillis() - lastDiagAt >= 2000) {
+                lastDiagAt = SystemClock.uptimeMillis()
+                AudioDiag.env(
+                    "recv-loop",
+                    mContext?.get(),
+                    "voiceType=${ch.mVoiceType} codec=$mCodecId talk=${ch.audioRecordStatus}" +
+                        " play=${ch.audioPlayStatus} rate=$mSamplerate ch=$mChannel" +
+                        " underrun=${audioTrackHelper.underrunCount()} " +
+                        diagTakePcmStats()
+                )
             }
 
             val nReadSize = AVAPIs.avRecvAudioData(
@@ -324,23 +435,24 @@ class RecvAudioJob(
                     }
                 }
                 d("initAudioTrack result=$initAudioTrack")
+                // 【临时诊断】播放器初始化时刻的音频环境与解码参数
+                AudioDiag.env(
+                    "recv-init",
+                    mContext?.get(),
+                    "voiceType=${ch.mVoiceType} codec=$mCodecId playMode=$mPlayMode" +
+                        " rate=$mSamplerate bits=$mDatabits ch=$mChannel trackOk=$initAudioTrack"
+                )
                 if (!initAudioTrack) break
                 mInitAudio = true
                 mFirst = false
             }
 
-            if (audioDatabits != -1 && audioChannel != -1
-                && (mSamplerate != lastEnvSampleRate || audioChannel != lastEnvChannel || audioDatabits != lastEnvBits)
-            ) {
-                lastEnvSampleRate = mSamplerate
-                lastEnvChannel = audioChannel
-                lastEnvBits = audioDatabits
+            // 录像音频环境由 LocalRecordHelper 内部去重：录像开始或格式变化时设置一次。
+            // 这里不能再用"格式是否变化"过滤，否则先看画面再点录像时不会重新设置，
+            // LocalRecording 拿不到音频环境，录出的文件就没有音轨。
+            if (audioDatabits != -1 && audioChannel != -1) {
                 LocalRecordHelper.setAudioEnvironment(mSamplerate, audioChannel, audioDatabits)
             }
-//            if (audioDatabits != -1 && audioChannel != -1) {
-//
-//                LocalRecordHelper.setAudioEnvironment(mSamplerate, audioChannel, audioDatabits)
-//            }
 
             if (isTwoWayVoiceType() && mCodecId == AVFrame.MEDIA_CODEC_AUDIO_PCM) {
                 if (ch.audioPlayStatus) {
@@ -428,6 +540,7 @@ class RecvAudioJob(
                                 ch.putPlayData(values, nReadSize, frame.timestamp.toLong())
                             }
                         } else {
+                            diagPcm(values, nReadSize, ch.audioRecordStatus)
                             audioTrackHelper.playAudio(values, 0, nReadSize)
                         }
                     }
@@ -445,6 +558,7 @@ class RecvAudioJob(
                             if (isTwoWayVoiceType()) {
                                 ch.captureAcousticEchoCanceler(decodeOutPutBuffer, decode)
                             }
+                            diagPcm(decodeOutPutBuffer, decode, ch.audioRecordStatus)
                             audioTrackHelper.playAudio(decodeOutPutBuffer, 0, decode)
                         }
                     }
@@ -463,6 +577,7 @@ class RecvAudioJob(
                             if (isTwoWayVoiceType()) {
                                 ch.captureAcousticEchoCanceler(decodeOutPutBuffer, decode)
                             }
+                            diagPcm(decodeOutPutBuffer, decode, ch.audioRecordStatus)
                             audioTrackHelper.playAudio(decodeOutPutBuffer, 0, decode)
                         }
                     }
@@ -543,6 +658,9 @@ class SendAudioJob(
     private var mContext: WeakReference<Context?>? = null
     private var mLastVoiceType: VoiceType? = null
     private var mAudioPlayerInited = false
+
+    /** 【临时诊断】对讲开启/关闭边沿标记，避免每帧刷日志 */
+    private var talkDiagOn = false
 
     private var mSendAudioSessionIndex = -1
     private var mSendAudioChannelIndex = -1
@@ -699,6 +817,16 @@ class SendAudioJob(
         while (isRunning && currentCoroutineContext().isActive && mSendAudioChannelIndex >= 0) {
             while (avChannel?.audioRecordStatus == true && isRunning && currentCoroutineContext().isActive) {
                 val ch = avChannel ?: break
+                // 【临时诊断】对讲开启边沿：确认此时 mode / 音量档是否被系统改动
+                if (AUDIO_DIAG && !talkDiagOn) {
+                    talkDiagOn = true
+                    AudioDiag.env(
+                        "talk-start",
+                        mContext?.get(),
+                        "voiceType=${ch.mVoiceType} codec=${ch.mAudioCodec}" +
+                            " recordStatus=${ch.audioRecordStatus}"
+                    )
+                }
                 if (mLastVoiceType != null && mLastVoiceType != ch.mVoiceType) {
                     d("voiceType changed: release audio resources")
                     ch.unInitAudioPlayer()
@@ -804,6 +932,16 @@ class SendAudioJob(
                 } else {
                     break
                 }
+            }
+
+            // 【临时诊断】对讲关闭边沿：确认 mode / 音量档是否恢复
+            if (AUDIO_DIAG && talkDiagOn) {
+                talkDiagOn = false
+                AudioDiag.env(
+                    "talk-stop",
+                    mContext?.get(),
+                    "voiceType=${avChannel?.mVoiceType} recordStatus=${avChannel?.audioRecordStatus}"
+                )
             }
 
             if (avChannel?.mVoiceType == VoiceType.TWO_WAY_VOICE
@@ -950,6 +1088,9 @@ internal class AudioTrackHelper {
     private var mAudioRecord: AudioRecord? = null
     private val lock = Any()
 
+    /** 【临时诊断】首帧写入结果只打一次，用于判断是否 underrun 丢数据 */
+    private var firstWriteDiag = true
+
     fun initAudioTrack(
         sampleRateHz: Int,
         channel: Int,
@@ -991,9 +1132,13 @@ internal class AudioTrackHelper {
                 track.setVolume(1f)
                 track.play()
                 mAudioTrack = track
+                firstWriteDiag = true
+                // 【临时诊断】新建 Track 的真实参数与音量
+                AudioDiag.track("recv-track-init", track, sampleRateHz, channelConfig, audioFormat, minBuf * 2)
                 true
             } catch (e: Exception) {
                 Liotc.e(TAG_RECV, "initAudioTrack failed error=${e.message}")
+                AudioDiag.note("recv-track-init", "failed rate=$sampleRateHz ch=$channel bits=$databits err=${e.message}")
                 mAudioTrack = null
                 false
             }
@@ -1006,6 +1151,14 @@ internal class AudioTrackHelper {
             val track = mAudioTrack ?: return
             val r = track.write(data, offset, size)   // 单次，不循环
             if (r < 0) Liotc.e(TAG_RECV, "playAudio write fail r=$r")
+            // 【临时诊断】首帧写入量：r < size 说明单次写丢数据，会表现为声音变小/断续
+            if (AUDIO_DIAG && firstWriteDiag) {
+                firstWriteDiag = false
+                AudioDiag.note(
+                    "recv-track-write",
+                    "first size=$size r=$r playState=${track.playState}"
+                )
+            }
         }
 //        if (size <= 0 || offset < 0 || offset + size > data.size) return
 //        synchronized(lock) {
@@ -1025,6 +1178,7 @@ internal class AudioTrackHelper {
     fun unInitAudioTrack() {
         synchronized(lock) {
             Liotc.d(TAG_RECV, "unInitAudioTrack")
+            AudioDiag.note("recv-track-release", "track=${mAudioTrack != null}")
             mAudioTrack?.runCatching { flush() }
             mAudioTrack?.runCatching { stop() }
             mAudioTrack?.runCatching { release() }
@@ -1033,6 +1187,9 @@ internal class AudioTrackHelper {
     }
 
     fun isEmpty() = synchronized(lock) { mAudioTrack == null }
+
+    /** 【临时诊断】欠载次数：持续增长说明 buffer 太小、写入跟不上，听感会发闷/断续 */
+    fun underrunCount(): Int = runCatching { mAudioTrack?.underrunCount ?: -1 }.getOrDefault(-1)
 
     //    @RequiresPermission(android.Manifest.permission.RECORD_AUDIO)
     fun initAudioRecord() {
@@ -1051,9 +1208,18 @@ internal class AudioTrackHelper {
             )
             if (record.state != AudioRecord.STATE_INITIALIZED) {
                 record.release()
+                AudioDiag.note("send-record-init", "failed state=${record.state} minBuf=$minBuf")
                 return
             }
             mAudioRecord = record
+            // 【临时诊断】录音开启时刻：部分 ROM 会因 input 打开而切换输出通路
+            AudioDiag.note(
+                "send-record-init",
+                "src=${runCatching { record.audioSource }.getOrDefault(-1)}" +
+                    " rate=8000 chCfg=${AudioFormat.CHANNEL_IN_MONO}" +
+                    " fmt=${AudioFormat.ENCODING_PCM_16BIT} buf=${minBuf * 2}" +
+                    " state=${record.state} recState=${record.recordingState}"
+            )
         }
     }
 
@@ -1062,6 +1228,7 @@ internal class AudioTrackHelper {
             val r = mAudioRecord ?: return
             if (r.recordingState != AudioRecord.RECORDSTATE_RECORDING && r.state == AudioRecord.STATE_INITIALIZED) {
                 r.startRecording()
+                AudioDiag.note("send-record-start", "recState=${r.recordingState}")
             }
         }
     }
@@ -1074,6 +1241,7 @@ internal class AudioTrackHelper {
 
     fun unInitAudioRecord() {
         synchronized(lock) {
+            AudioDiag.note("send-record-release", "record=${mAudioRecord != null}")
             mAudioRecord?.runCatching { stop() }
             mAudioRecord?.runCatching { release() }
             mAudioRecord = null

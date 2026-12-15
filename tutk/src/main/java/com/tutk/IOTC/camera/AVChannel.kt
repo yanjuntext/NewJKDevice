@@ -15,7 +15,7 @@ import com.tutk.IOTC.*
 import com.tutk.IOTC.status.PlayMode
 import com.tutk.IOTC.status.RecordStatus
 import com.tutk.IOTC.status.VoiceType
-import com.tutk.libSLC.AcousticEchoCanceler
+import com.jkapp.aec.AecProcessor
 import com.tutk.webtrc.MyAudioPlayer
 import kotlinx.coroutines.*
 
@@ -121,7 +121,7 @@ class AVChannel(
     //语音类型
     internal var mVoiceType = VoiceType.ONE_WAY_VOICE
 
-    private var mAcousticEchoCanceler: AcousticEchoCanceler? = null
+    private var mAcousticEchoCanceler: AecProcessor? = null
 
     var audioRecordVolume: Double = 0.0
 
@@ -245,7 +245,9 @@ class AVChannel(
         d("zrtAudioPlayer", "initAudioPlayer")
         mAudioFrame = AudioFrame()
 //        mAudioPlayer = AudioPlayer.getInstance().init(context, null, Frequency.PCM_8K)
-        mAudioPlayer = MyAudioPlayer.getInstance().init(context, null, Frequency.PCM_8K)
+        // 每通道独立实例：内部各自持有一个 libjk_aec.so 的 AEC 句柄，
+        // 避免多路 PCM 双向语音共用全局单例而互相销毁句柄。
+        mAudioPlayer = MyAudioPlayer.newInstance().init(context, null, Frequency.PCM_8K)
         mAudioPlayer?.setOnAudioPlayerVolumeChangeListener {
             audioRecordVolume = it
         }
@@ -421,24 +423,22 @@ class AVChannel(
     internal fun initAcousticEchoCanceler(): Boolean {
         if (mAcousticEchoCanceler == null) {
             d("AcousticEchoCanceler", "initAcousticEchoCanceler")
-            mAcousticEchoCanceler = AcousticEchoCanceler()
-            mAcousticEchoCanceler?.Open(8000, 16)
+            val aec = AecProcessor()
+            // 采集端固定 8kHz / 16bit，AEC 采样率必须与 near 一致
+            aec.open(8000, 16)
+            mAcousticEchoCanceler = aec
         }
         return true
     }
 
+    /** 下行：解码后的 PCM 作为远端参考喂给 AEC（写 AudioTrack 之前调用） */
     internal fun captureAcousticEchoCanceler(data: ByteArray, length: Int) {
-        if (mAcousticEchoCanceler != null) {
-            d("AcousticEchoCanceler", "captureAcousticEchoCanceler")
-        }
-        mAcousticEchoCanceler?.Capture(data, length)
+        mAcousticEchoCanceler?.capture(data, length)
     }
 
+    /** 上行：对采集到的 PCM 就地消回声（编码之前调用） */
     internal fun playAcousticEchoCanceler(data: ByteArray, length: Int) {
-        if (mAcousticEchoCanceler != null) {
-            d("AcousticEchoCanceler", "playAcousticEchoCanceler")
-        }
-        mAcousticEchoCanceler?.Play(data, length)
+        mAcousticEchoCanceler?.play(data, length)
     }
 
     internal fun releaseAcousticEchoCanceler() {
