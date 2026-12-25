@@ -71,9 +71,7 @@ class AVFrameQueue(
      * 旧值 1500/1200 相当于 60s/48s，一旦积压延迟就以分钟计。
      */
     fun addLast(avFrame: AVFrame) {
-        vLog("JKVideo","addLast 000 size=${listData.size} maxSize=${maxSize} lowSize=${lowSize}")
         lock.lock()
-        vLog("JKVideo","addLast 111 ${listData.size}")
         try {
             if (listData.size > maxSize) {
                 while (listData.size > lowSize) {

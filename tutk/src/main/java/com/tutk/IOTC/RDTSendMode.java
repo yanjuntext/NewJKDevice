@@ -5,9 +5,6 @@
  */
 package com.tutk.IOTC;
 
-import androidx.annotation.Keep;
-
-@Keep
 public enum RDTSendMode {
 	Buffered,
 	Direct;

@@ -15,12 +15,14 @@ import com.tutk.bean.TSupportStream
 import com.tutk.bean.TTimeZone
 import com.tutk.io.*
 import kotlinx.coroutines.*
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import java.lang.ref.WeakReference
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.locks.ReentrantLock
 
 /**
@@ -193,6 +195,9 @@ open class Camera(
 
     private var mIVOTCListener: IVRegisterIOTCListener? = null
 
+    /** 录像中检测到视频尺寸变化时是否自动结束录像，默认为开。 */
+    private var autoStopRecordOnResolutionChange = true
+
     // ---- Session 状态 ----
     @Volatile
     private var nGSID = -1
@@ -340,6 +345,77 @@ open class Camera(
 
     fun isSessionConnected(): Boolean = mSID >= 0
 
+    /**
+     * 主动查询设备当前是否在线（异步，不阻塞调用线程，可在主线程直接调用）。
+     *
+     * 与 runConnectLoop 中每 [SESSION_CHECK_INTERVAL_MS] 的定时检查不同，本方法会立即
+     * 在 IO 线程调用 [IOTCAPIs.IOTC_Session_Check_Ex] 查询一次：
+     * - ret >= 0：在线，不通知；
+     * - ret < 0：不修改会话状态，按与 runConnectLoop 相同的方式通过
+     *   [broadCameraSessionStatus] 向 [OnSessionChannelCallback.receiveSessionInfo]
+     *   回调 [CONNECTION_STATE_TIMEOUT] 或 [CONNECTION_STATE_CONNECT_FAILED]，
+     *   并唤醒连接循环由 runConnectLoop 自行完成断线判定与重连。
+     *
+     * 若检测期间调用了 [disconnect] 或会话已变化，本次结果会被丢弃，不会产生误回调。
+     */
+    fun checkOnline() {
+        checkOnlineJob?.cancel()
+        checkOnlineJob = connectScope.launch {
+            val epoch = sessionEpoch.get()
+            val sid = mSID
+            Liotc.d(
+                "checkOnline",
+                "uid=${uid}  mSID=${sid}"
+            )
+            if (sid < 0 || sid == IOTC_CONNECT_ING) return@launch
+
+            val ret = withContext(Dispatchers.IO) {
+                // 进入 native 前再确认一次，避免对已关闭/已变更的会话发起检查
+                if (epoch != sessionEpoch.get() || mSID != sid) null
+                else checkSessionAlive(sid)
+            } ?: return@launch
+
+            Liotc.d(
+                "checkOnline",
+                "uid=${uid}  mSID=${sid} ret=${ret}"
+            )
+            if (ret >= 0) return@launch
+
+            // 检测期间发生过 disconnect/reconnect 或会话已变化，丢弃本次结果
+            if (epoch != sessionEpoch.get() || mSID != sid) return@launch
+
+            // 与 runConnectLoop 一致：在主线程通过同一回调通道通知调用端
+            broadCameraSessionStatus(sessionLostFailCode(ret))
+
+            // 连接循环仍在运行则唤醒它，由 runConnectLoop 自行处理断线与重连
+            if (connecting) {
+                onlineCheckSignal.trySend(Unit)
+            }
+        }
+    }
+
+    /** 阶段 2 断线时根据 IOTC 错误码映射回调状态码 */
+    private fun sessionLostFailCode(ret: Int): Int =
+        if (ret == IOTCAPIs.IOTC_ER_REMOTE_TIMEOUT_DISCONNECT ||
+            ret == IOTCAPIs.IOTC_ER_TIMEOUT
+        ) CONNECTION_STATE_TIMEOUT else CONNECTION_STATE_CONNECT_FAILED
+
+    /** 串行执行一次 IOTC_Session_Check_Ex，在线时顺带刷新 mSessionMode */
+    private fun checkSessionAlive(sid: Int): Int {
+        val stSInfoEx = St_SInfoEx()
+        val ret = synchronized(sessionCheckLock) {
+            IOTCAPIs.IOTC_Session_Check_Ex(sid, stSInfoEx)
+        }
+        if (ret >= 0) {
+            mSessionMode = stSInfoEx.Mode.toInt()
+        }
+        Liotc.d(
+            "runConnectLoop",
+            "uid=${uid} IOTC_Session_Check_Ex mSID=${sid} ret=${ret}   camera=${this}"
+        )
+        return ret
+    }
+
     fun isChannelConnected(avChannel: Int): Boolean {
         val ch = mAVChannels.firstOrNull { it.mChannel == avChannel } ?: return false
         return mSID >= 0 && ch.mAvIndex >= 0
@@ -399,6 +475,11 @@ open class Camera(
 
     fun disconnect() {
         Liotc.d("disconnect", "disconnect size[${mAVChannels.size}] uid[$uid]")
+        // 标记会话代次并取消进行中的主动检测，避免断开后仍回调掉线状态
+        sessionEpoch.incrementAndGet()
+        checkOnlineJob?.cancel()
+        checkOnlineJob = null
+
         handler.removeMessages(OPT_RECONNECT)
 
         stopConnectJob()
@@ -483,12 +564,25 @@ open class Camera(
     private var connectJob: Job? = null
     private val connectScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
+    /** 主动在线检测唤醒信号：CONFLATED，多次请求合并为一次 */
+    private val onlineCheckSignal = Channel<Unit>(Channel.CONFLATED)
+
+    /** 串行化 IOTC_Session_Check_Ex 调用，避免定时检查与主动检查并发 */
+    private val sessionCheckLock = Any()
+
+    /** 会话代次：disconnect 时自增，用于丢弃已失效的主动检测结果 */
+    private val sessionEpoch = AtomicLong(0)
+
+    /** 当前进行中的主动在线检测任务，disconnect 时取消 */
+    private var checkOnlineJob: Job? = null
+
     private fun startConnectJob(delayTime: Long = 500L) {
         if (connectJob?.isActive == true) {
             d("startConnectJob", "connectJob isActive")
             return
         }
         connecting = true
+        onlineCheckSignal.tryReceive()
         connectJob?.cancel()
         connectJob = null
 
@@ -610,24 +704,23 @@ open class Camera(
 
             // ================= 阶段 2：保持 + 检查 =================
             if (mSID >= 0 && mSID != IOTC_CONNECT_ING) {
-                delay(SESSION_CHECK_INTERVAL_MS)
+                // 等待固定检查间隔，或等待 checkOnline() 主动唤醒
+                withTimeoutOrNull(SESSION_CHECK_INTERVAL_MS) {
+                    onlineCheckSignal.receive()
+                }
                 if (!connecting || !currentCoroutineContext().isActive) break
                 if (mSID < 0 || mSID == IOTC_CONNECT_ING) continue
 
-                val stSInfoEx = St_SInfoEx()
-                val ret = IOTCAPIs.IOTC_Session_Check_Ex(mSID, stSInfoEx)
-                Liotc.d("runConnectLoop","uid=${uid} IOTC_Session_Check_Ex mSID=${mSID} ret=${ret}   camera=${this}")
+                val sid = mSID
+                val ret = checkSessionAlive(sid)
                 if (ret >= 0) {
-                    mSessionMode = stSInfoEx.Mode.toInt()
                     continue
                 }
 
                 // 断线
                 mSID = -1
                 setAvChannelSid(-1)
-                val failCode = if (ret == IOTCAPIs.IOTC_ER_REMOTE_TIMEOUT_DISCONNECT ||
-                    ret == IOTCAPIs.IOTC_ER_TIMEOUT
-                ) CONNECTION_STATE_TIMEOUT else CONNECTION_STATE_CONNECT_FAILED
+                val failCode = sessionLostFailCode(ret)
 
                 if (mReconnectTime >= 1000 && reconnectCount < MAX_RECONNECT_TIMES) {
                     reconnectCount++
@@ -758,6 +851,24 @@ open class Camera(
 
     /*------------------------------- 录像 -------------------------------*/
 
+    /**
+     * 设置录像中检测到视频尺寸变化时是否自动结束录像。
+     *
+     * @param enabled true：尺寸变化则结束录像并通知上层（默认）；
+     *                false：尺寸变化仍继续录像。
+     */
+    fun setAutoStopRecordOnResolutionChange(enabled: Boolean) {
+        autoStopRecordOnResolutionChange = enabled
+    }
+
+    /** 录像中检测到视频尺寸变化时是否自动结束录像。 */
+    fun isAutoStopRecordOnResolutionChange(): Boolean = autoStopRecordOnResolutionChange
+
+    /** 获取指定通道当前拿到的视频编码 ID；尚未拿到时返回 -1。 */
+    fun getVideoCodec(avChannel: Int): Int {
+        return mAVChannels.firstOrNull { it.mChannel == avChannel }?.codeId ?: -1
+    }
+
     internal fun startRecord(
         context: Context?,
         channel: Int,
@@ -766,12 +877,22 @@ open class Camera(
         height: Int,
         onResultCallback: OnResultCallback<RecordStatus>? = null
     ) {
+        vLog("LocalRecord","startRecord 111")
         val ch = mAVChannels.firstOrNull { it.mChannel == channel }
         if (ch == null) {
             onResultCallback?.onResult(RecordStatus.VIDEO_CODEC_NULL)
             return
         }
-        LocalRecordHelper.startRecord(context, file, width, height, ch, onResultCallback)
+        vLog("LocalRecord","startRecord 222")
+        LocalRecordHelper.startRecord(
+            context,
+            file,
+            width,
+            height,
+            ch,
+            autoStopRecordOnResolutionChange,
+            onResultCallback
+        )
     }
 
     internal fun stopRecord() {

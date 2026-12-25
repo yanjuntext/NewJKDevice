@@ -1307,7 +1307,9 @@ class DecodeVideoJob(
                         LocalRecordHelper.recordVideoFrame(
                             _data,
                             avFrameSize,
-                            mAvFrame.isIFrame()
+                            mAvFrame.isIFrame(),
+                            w,
+                            h
                         )
                     }
                 }
@@ -1331,7 +1333,9 @@ class DecodeVideoJob(
                         LocalRecordHelper.recordVideoFrame(
                             _data,
                             avFrameSize,
-                            true
+                            true,
+                            bmp?.width ?: 0,
+                            bmp?.height ?: 0
                         )
                     }
 
@@ -1416,7 +1420,6 @@ class DecodeVideoJob(
                 avChannel?.camera?.uid ?: "",
                 MultiDeviceDecoder.COLOR_FORMAT_RGBA,
                 if (codecId == AVFrame.MEDIA_CODEC_VIDEO_H265) 1 else 0,
-                false
             )
             mVideoBuffer = ByteBuffer.allocateDirect(MAX_FRAMEBUF)
             mYuvData = ByteArray(MAX_FRAMEBUF)
@@ -1579,6 +1582,15 @@ internal object LocalRecordHelper {
     private var lastEnvChannel = -1
     private var lastEnvDatabits = -1
 
+    // 录像基准视频尺寸（第一帧实际解码尺寸）。切清晰度后若解码出的宽高与基准不一致，
+    // 说明尺寸真的变了，应停止录像并通知上层；尺寸不变仅码率变化则继续录。
+    private var recordWidth = 0
+    private var recordHeight = 0
+    private var stopByResolution = false
+
+    // 录像中检测到尺寸变化时是否自动结束录像（由 Camera 传入，默认为开）。
+    private var autoStopOnResolutionChange = true
+
     internal fun isRecordingOwner(avChannel: AVChannel?): Boolean {
         if (!recording || avChannel == null) return false
         return mAvChannel?.get() === avChannel
@@ -1591,20 +1603,22 @@ internal object LocalRecordHelper {
         width: Int,
         height: Int,
         avChannel: AVChannel?,
+        autoStopOnResolutionChange: Boolean = true,
         onResultCallback: OnResultCallback<RecordStatus>?
     ) {
+        vLog("LocalRecord","startRecord 333")
         if (context == null) {
             d(TAG, "don't record because context is null")
             onResultCallback?.onResult(RecordStatus.CONTEXT_NULL)
             return
         }
-
+        vLog("LocalRecord","startRecord 444")
         if (name.isNullOrEmpty()) {
             d(TAG, "don't record because file name is null [$name]")
             onResultCallback?.onResult(RecordStatus.FILE_NAME_ILLEGAL)
             return
         }
-
+        vLog("LocalRecord","startRecord 555")
         if (avChannel == null || (avChannel.codeId != AVFrame.MEDIA_CODEC_VIDEO_H265
                     && avChannel.codeId != AVFrame.MEDIA_CODEC_VIDEO_H264
                     && avChannel.codeId != AVFrame.MEDIA_CODEC_VIDEO_MJPEG
@@ -1614,17 +1628,22 @@ internal object LocalRecordHelper {
             onResultCallback?.onResult(RecordStatus.VIDEO_CODEC_NULL)
             return
         }
-
+        vLog("LocalRecord","startRecord 666")
         if (recording) {
             d(TAG, "have a video recording, reject new one from uid[${avChannel.uid}]")
             onResultCallback?.onResult(RecordStatus.HAD_RECORDING)
             return
         }
-
+        vLog("LocalRecord","startRecord 777")
         fileName = name
         mContext = WeakReference(context)
         mAvChannel = WeakReference(avChannel)
 
+        recordWidth = 0
+        recordHeight = 0
+        stopByResolution = false
+        this.autoStopOnResolutionChange = autoStopOnResolutionChange
+        vLog("LocalRecord","startRecord 888 width:$width height:$height")
         startRecordInternal(
             if (width == 0) 1280 else width,
             if (height == 0) 720 else height,
@@ -1637,12 +1656,13 @@ internal object LocalRecordHelper {
         height: Int,
         onResultCallback: OnResultCallback<RecordStatus>?
     ) {
+        vLog("LocalRecord","startRecord 999 width:$width height:$height")
         if (recording) {
             d(TAG, "have a video recording")
             onResultCallback?.onResult(RecordStatus.HAD_RECORDING)
             return
         }
-
+        vLog("LocalRecord","startRecord 101010")
         val codeId = when (mAvChannel?.get()?.codeId) {
             AVFrame.MEDIA_CODEC_VIDEO_H264 -> AVFrame.MEDIA_CODEC_VIDEO_H264
             AVFrame.MEDIA_CODEC_VIDEO_H265 -> AVFrame.MEDIA_CODEC_VIDEO_H265
@@ -1650,27 +1670,27 @@ internal object LocalRecordHelper {
             AVFrame.MEDIA_CODEC_VIDEO_MPEG4 -> AVFrame.MEDIA_CODEC_VIDEO_MPEG4
             else -> null
         }
-
+        vLog("LocalRecord","startRecord 111111111111")
         if (codeId == null) {
             onResultCallback?.onResult(RecordStatus.VIDEO_CODEC_NULL)
             return
         }
-
+        vLog("LocalRecord","startRecord 1212121212")
         if (fileName.isNullOrEmpty()) {
             onResultCallback?.onResult(RecordStatus.FILE_NAME_ILLEGAL)
             return
         }
-
+        vLog("LocalRecord","startRecord 13131313")
         isSetAudioEnvironment = false
 
         mRecordJob = scope.launch {
             try {
                 recording = true
-
+                vLog("LocalRecord","startRecord 141414")
                 mAvChannel?.get()?.let { avChannel ->
                     avChannel.setAudioTrackStatus(mContext?.get(), avChannel.audioPlayStatus, true)
                 }
-
+                vLog("LocalRecord","startRecord 151515 codeId=${codeId}")
                 if (codeId == AVFrame.MEDIA_CODEC_VIDEO_H265) {
                     var delayCount = 0
                     while (!canRecording && delayCount < 700) {
@@ -1678,20 +1698,23 @@ internal object LocalRecordHelper {
                         delayCount++
                     }
                 }
-
+                vLog("LocalRecord","startRecord 161616")
                 if (recording && isActive) {
                     // startRecording 内部会 wait 音频环境(最长 1s)与第一个 I 帧
                     // (GOP 通常 1~2s)。这些阻塞 wait 不能落在 Main 线程，否则
                     // 点击录像的瞬间 UI 会卡 1~2 秒。移到 IO 线程等待，
                     // Main 立即返回，录像在 I 帧到达后照常开始。
                     withContext(Dispatchers.IO) {
+                        mLocalRecord.setAutoStopOnResolutionChange(autoStopOnResolutionChange)
                         mLocalRecord.setRecorderVideoTrack(width, height)
                         mLocalRecord.startRecording(codeId, fileName, true)
                     }
+                    vLog("LocalRecord","startRecord 171717")
                     startRecording = true
                     mRecordTime = 0
 
                     withContext(Dispatchers.Main) {
+                        vLog("LocalRecord","startRecord 181818")
                         onResultCallback?.onResult(RecordStatus.RECORDING)
                         mAvChannel?.get()?.iavChannelStatus?.onAVChannelRecordStatus(
                             RecordStatus.RECORD_START,
@@ -1703,8 +1726,10 @@ internal object LocalRecordHelper {
                 }
             } catch (e: CancellationException) {
                 d(TAG, "record job cancelled")
+                vLog("LocalRecord","startRecord 0000 error=${e.message}")
             } catch (e: Exception) {
                 e(TAG, "record job crashed ${e.message}")
+                vLog("LocalRecord","startRecord error=${e.message}")
             }
         }
     }
@@ -1729,9 +1754,50 @@ internal object LocalRecordHelper {
         mLocalRecord.setParserBuffer(data)
     }
 
-    internal fun recordVideoFrame(data: ByteArray?, size: Int, isIFrame: Boolean) {
+    internal fun recordVideoFrame(data: ByteArray?, size: Int, isIFrame: Boolean, width: Int, height: Int) {
         if (data == null || !recording) return
-        mLocalRecord.recordVideoFrame(data, size, isIFrame)
+
+        // 切清晰度后若实际解码尺寸发生变化：
+        // - 开关打开：停止录像并通知上层；
+        // - 开关关闭：继续录，仅更新基准尺寸。
+        // 尺寸不变（仅码率变化）继续录。宽高为 0 表示该帧尚未解出完整画面，跳过检测。
+        if (width > 0 && height > 0) {
+            if (recordWidth == 0 || recordHeight == 0) {
+                recordWidth = width
+                recordHeight = height
+                d(TAG, "record video size init ${recordWidth}x$recordHeight")
+            } else if (recordWidth != width || recordHeight != height) {
+                if (autoStopOnResolutionChange) {
+                    if (!stopByResolution) {
+                        stopByResolution = true
+                        e(TAG, "record video size changed ${recordWidth}x$recordHeight -> ${width}x$height, stop recording")
+                        scope.launch { stopRecord() }
+                    }
+                    return
+                } else {
+                    d(TAG, "record video size changed ${recordWidth}x$recordHeight -> ${width}x$height, keep recording (auto stop disabled)")
+                    recordWidth = width
+                    recordHeight = height
+                }
+            }
+        }
+
+        // 底层按帧内 SPS 判定分辨率：变化时已丢弃该帧并返回是否需要停止录像。
+        // 解码宽高可能滞后（切换首帧仍报旧尺寸），以该判定为准可避免新尺寸帧写入旧尺寸轨。
+        if (mLocalRecord.recordVideoFrame(data, size, isIFrame)) {
+            if (autoStopOnResolutionChange && !stopByResolution) {
+                stopByResolution = true
+                e(TAG, "native detected video size changed, stop recording")
+                scope.launch { stopRecord() }
+            }
+        }
+    }
+
+    /** 当前通道切换清晰度：录像从下一个关键帧重新对齐，丢弃切换过渡帧。 */
+    internal fun notifyVideoSwitch(channel: Int) {
+        if (!recording) return
+        if (mAvChannel?.get()?.mChannel != channel) return
+        mLocalRecord.notifyVideoSwitch()
     }
 
     internal fun setAudioEnvironment(samplerate: Int, channel: Int, databits: Int) {

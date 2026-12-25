@@ -14,9 +14,6 @@
 
 package com.tutk.IOTC;
 
-import androidx.annotation.Keep;
-
-@Keep
 //base on struct st_SInfo of IOTCAPIs.h
 public class St_SInfoEx {
 	public int		size;
@@ -42,5 +39,5 @@ public class St_SInfoEx {
 	public int		RemoteWANPort;
 	public byte 		isNebula;
 	public byte		isUseAuthkey;
-	public byte		dataTransmitMode; // 1:Integrity mode, 2:Compatibility mode
+    public byte		dataTransmitMode; // 1:Integrity mode, 2:Compatibility mode
 }

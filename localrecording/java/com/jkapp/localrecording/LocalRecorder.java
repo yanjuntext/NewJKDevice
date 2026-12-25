@@ -15,6 +15,8 @@ public class LocalRecorder {
     public static final int VIDEO_TYPE_AVC = 1;
     /** 视频封装类型：H.265 / HEVC。 */
     public static final int VIDEO_TYPE_HEVC = 2;
+    /** 视频封装类型：Motion-JPEG（每帧一张完整 JPEG，sample entry 为 jpeg）。 */
+    public static final int VIDEO_TYPE_MJPEG = 3;
 
     private long nativeHandle = 0;
 
@@ -26,7 +28,8 @@ public class LocalRecorder {
      * 打开录像文件。
      *
      * @param path      输出 MP4 文件路径
-     * @param videoType {@link #VIDEO_TYPE_AVC} 或 {@link #VIDEO_TYPE_HEVC}
+     * @param videoType {@link #VIDEO_TYPE_AVC}、{@link #VIDEO_TYPE_HEVC}
+     *                  或 {@link #VIDEO_TYPE_MJPEG}
      */
     public void Open(String path, int videoType) {
         nativeHandle = nativeOpen(path, videoType);
@@ -65,10 +68,32 @@ public class LocalRecorder {
         return nativeSetVideoParser(nativeHandle, data, size);
     }
 
-    /** 写入一帧视频（已编码 H.264/H.265，durationMs 为该帧时长）。 */
-    public synchronized void WriteVideo(byte[] data, int size, int durationMs) {
-        if (nativeHandle == 0 || data == null || size <= 0) return;
-        nativeWriteVideo(nativeHandle, data, size, durationMs);
+    /**
+     * 写入一帧视频（已编码 H.264/H.265，durationMs 为该帧时长）。
+     *
+     * @return true 表示底层按帧内参数集检测到分辨率变化、已丢弃该帧且需要停止录像
+     */
+    public synchronized boolean WriteVideo(byte[] data, int size, int durationMs) {
+        if (nativeHandle == 0 || data == null || size <= 0) return false;
+        return nativeWriteVideo(nativeHandle, data, size, durationMs);
+    }
+
+    /**
+     * 设置录像中检测到视频分辨率变化时是否自动停止录像。
+     * 关闭后分辨率变化仍继续写入（不丢弃帧），由上层自行处理。
+     */
+    public void SetAutoStopOnResolutionChange(boolean enabled) {
+        if (nativeHandle == 0) return;
+        nativeSetAutoStopOnResolutionChange(nativeHandle, enabled);
+    }
+
+    /**
+     * 通知底层清晰度/分辨率切换：丢弃过渡帧，从下一个关键帧继续写入，
+     * 避免切换瞬间写入依赖旧参考帧的帧导致录像短暂花屏。
+     */
+    public synchronized void NotifyVideoSwitch() {
+        if (nativeHandle == 0) return;
+        nativeNotifyVideoSwitch(nativeHandle);
     }
 
     /** 写入一帧音频（AAC 裸帧，durationMs 为该帧时长）。 */
@@ -97,7 +122,9 @@ public class LocalRecorder {
     private native boolean nativeSetVideoTrack(long handle, int width, int height);
     private native boolean nativeSetAudioTrack(long handle, int sampleRate, int channels);
     private native boolean nativeSetVideoParser(long handle, byte[] data, int size);
-    private native void nativeWriteVideo(long handle, byte[] data, int size, int durationMs);
+    private native void nativeSetAutoStopOnResolutionChange(long handle, boolean enabled);
+    private native void nativeNotifyVideoSwitch(long handle);
+    private native boolean nativeWriteVideo(long handle, byte[] data, int size, int durationMs);
     private native void nativeWriteAudio(long handle, byte[] data, int size, int durationMs);
     private native long nativeGetVideoTimestamp(long handle);
     private native long nativeGetAudioTimestamp(long handle);

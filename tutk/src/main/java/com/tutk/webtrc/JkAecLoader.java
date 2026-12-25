@@ -49,9 +49,9 @@ public final class JkAecLoader {
                         Log.d("JkAecLoader", "loadLibrary: jk_aec");
                     } catch (UnsatisfiedLinkError e) {
                         // 回退到旧的实现（旧 .so 保留在 jniLibs 中）
-                        System.loadLibrary("webrtc_android");
-                        System.loadLibrary("webrtc_jni");
-                        Log.d("JkAecLoader", "loadLibrary: webrtc_android");
+//                        System.loadLibrary("webrtc_android");
+//                        System.loadLibrary("webrtc_jni");
+//                        Log.d("JkAecLoader", "loadLibrary: webrtc_android");
                     }
                 }
             });

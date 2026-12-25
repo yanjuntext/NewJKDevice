@@ -29,13 +29,18 @@ object CameraProvider {
      * @param viewAccount 视图账号，默认 admin
      * @param newDevice 是否为新设备
      * @param isPcmAudioRecvSize800 是否使用 800 字节 PCM 音频接收，默认 true
+     * @param reconnectTime 自动重连时间
+     * @param autoStopRecordOnResolutionChange 录像时，如果视频尺寸发生了变化，是否自动结束录像
+     *
      */
     fun getCamera(
         uid: String,
         password: String,
         viewAccount: String = "admin",
         newDevice: Boolean = false,
-        isPcmAudioRecvSize800: Boolean = true
+        isPcmAudioRecvSize800: Boolean = true,
+        reconnectTime: Long = 0L,
+        autoStopRecordOnResolutionChange: Boolean = true
     ): Camera {
         require(uid.isNotEmpty()) { "device uid must not be empty" }
         val lock = lockFor(uid)
@@ -51,7 +56,8 @@ object CameraProvider {
                 newDevice,
                 isPcmAudioRecvSize800
             ).apply {
-                setReconnectTime(0)
+                setReconnectTime(reconnectTime)
+                setAutoStopRecordOnResolutionChange(autoStopRecordOnResolutionChange)
             }.also {
                 Liotc.d("CameraProvider", "getCamera uid=$uid camera=$it")
                 cameras[uid] = it

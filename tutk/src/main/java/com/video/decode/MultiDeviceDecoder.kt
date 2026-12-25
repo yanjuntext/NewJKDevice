@@ -7,7 +7,7 @@ class MultiDeviceDecoder(
     private val uid: String,
     colorFormat: Int,
     codecType: Int,
-    val enableSplit: Boolean
+    val enableSplit: Boolean = false
 ) {
     private val instanceKey = "$uid#${System.identityHashCode(this)}"
     companion object {

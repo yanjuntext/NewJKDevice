@@ -23,6 +23,7 @@ import com.tutk.IOTC.FrameBitmapPool
 import com.tutk.IOTC.GifEncoder
 import com.tutk.IOTC.GifFrameBuffer
 import com.tutk.IOTC.Liotc
+import com.tutk.IOTC.camera.LocalRecordHelper
 import com.tutk.IOTC.camera.VideoQuality
 import com.tutk.IOTC.listener.*
 import com.tutk.IOTC.status.PlayMode
@@ -778,6 +779,9 @@ class MonitorVer @JvmOverloads constructor(
 
     //切换分辨率的时候，停止解码视频
     private fun changeQualityStopDecoderVideo(changeing: Boolean = false) {
+        if (changeing) {
+            LocalRecordHelper.notifyVideoSwitch(mAvChannel)
+        }
 //        mCamera?.changeQualityStopDecoderVideo(mAvChannel, changeing)
     }
 
@@ -814,7 +818,15 @@ class MonitorVer @JvmOverloads constructor(
         mAVChannelRecordStatus = null
     }
 
-    fun startRecord(file: String?, callback: OnResultCallback<RecordStatus>?) {
+    fun startRecord(file: String?, callback: OnResultCallback<RecordStatus>?): Boolean {
+        // 先判断视频编码：没拿到编码直接结束，不进入录像流程
+        val codec = mCamera?.getVideoCodec(mAvChannel) ?: -1
+        if (codec < 0) {
+            Liotc.d("MonitorVer", "startRecord video codec not ready avChannel=$mAvChannel, abort")
+            callback?.onResult(RecordStatus.VIDEO_CODEC_NULL)
+            return false
+        }
+
         mCamera?.startRecord(
             context,
             mAvChannel,
@@ -827,6 +839,7 @@ class MonitorVer @JvmOverloads constructor(
             isRecording = result == RecordStatus.RECORDING
             callback?.onResult(result)
         }
+        return true
     }
 
 

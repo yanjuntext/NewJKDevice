@@ -1,8 +1,5 @@
 package com.tutk.IOTC;
 
-import androidx.annotation.Keep;
-
-@Keep
 public class St_LogAttr {
     public LogLevel log_level = LogLevel.LEVEL_VERBOSE;
     public String path = "";  // log path must be set in Android environment

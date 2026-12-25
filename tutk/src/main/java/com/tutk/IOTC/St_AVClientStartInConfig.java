@@ -13,14 +13,9 @@
 
 package com.tutk.IOTC;
 
-//base on the struct AVClientStartInConfig in AVAPIs.h'
-
-import androidx.annotation.Keep;
-
-@Keep
+//base on the struct AVClientStartInConfig in AVAPIs.h
 public class St_AVClientStartInConfig
 {
-
     public int iotc_session_id;
     public int iotc_channel_id;
     public int timeout_sec;

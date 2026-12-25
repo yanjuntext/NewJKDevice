@@ -13,10 +13,7 @@
 
 package com.tutk.IOTC;
 
-import androidx.annotation.Keep;
-
 //base on the struct _AVServStartInConfig in AVAPIs.h
-@Keep
 public class St_AVServStartInConfig
 {
     public int iotc_session_id;

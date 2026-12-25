@@ -13,10 +13,7 @@
 
 package com.tutk.IOTC;
 
-import androidx.annotation.Keep;
-
 //base on the struct VSaaSContractInfo in AVAPIs.h
-@Keep
 public class VSaaSContractInfo
 {
     public int contract_type;

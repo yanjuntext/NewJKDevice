@@ -917,8 +917,12 @@ class PlaybackMonitor @JvmOverloads constructor(
      * 既不推帧也不发 STOP/END 响应，界面会一直停在最后一帧、进度条不动。
      * 这里主动检测「播放中长时间没有新帧」，按情况收尾或从当前位置重新拉起回放。
      */
+    /**看门狗总开关，暂时屏蔽：置 false 时只记录不检测、不自动恢复*/
+    private val PLAYBACK_WATCHDOG_ENABLED = false
+
     private fun startPlaybackWatchdog() {
         mLastFrameDataAt = SystemClock.uptimeMillis()
+        if (!PLAYBACK_WATCHDOG_ENABLED) return
         if (mWatchdogJob?.isActive == true) return
         mWatchdogJob = GlobalScope.launch(Dispatchers.Main) {
             while (isActive) {

@@ -31,6 +31,8 @@ public class LocalRecording {
     private String bt = null;
     private LocalRecorder bu = new LocalRecorder();
     private AudioEncoder bv;
+    // 录像中检测到视频分辨率变化时是否自动停止（由上层设置，默认开启）
+    private boolean bx = true;
 
     public LocalRecording() {
     }
@@ -46,6 +48,20 @@ public class LocalRecording {
 //            Liotc.INSTANCE.i("code", "setsize");
             this.bd.bw.notify();
         }
+    }
+
+    /** 通知底层：切换清晰度/分辨率后从下一个关键帧继续写录像。 */
+    public void notifyVideoSwitch() {
+        this.bu.NotifyVideoSwitch();
+    }
+
+    /**
+     * 设置录像中检测到视频分辨率变化时是否自动停止录像。
+     * 关闭后分辨率变化仍继续写入（由 native 忽略尺寸变化继续录）。
+     */
+    public void setAutoStopOnResolutionChange(boolean enabled) {
+        this.bx = enabled;
+        this.bu.SetAutoStopOnResolutionChange(enabled);
     }
 
     public void setAudioEnvironment(int var1, int var2, int var3) {
@@ -164,6 +180,7 @@ public class LocalRecording {
                 } else {
                     this.bu.Open(var2, 1);
                 }
+                this.bu.SetAutoStopOnResolutionChange(this.bx);
 //                Liotc.INSTANCE.e("LocalRecording", "555");
                 if (!this.bs) {
                     this.bu.SetAudioTrack(this.bg, this.bh);
@@ -291,6 +308,11 @@ public class LocalRecording {
         }
     }
 
+    /**
+     * 写入一帧视频。
+     *
+     * @return true 表示底层按帧内参数集检测到分辨率变化、已丢弃该帧且需要停止录像
+     */
     public boolean recordVideoFrame(byte[] var1, int var2, boolean var3) {
         if (var3) {
             this.bp = true;
@@ -309,6 +331,7 @@ public class LocalRecording {
             }
         }
 
+        boolean needStop;
         synchronized(this) {
             if (!this.bq) {
                 return false;
@@ -320,11 +343,11 @@ public class LocalRecording {
 
             int var5 = this.h();
 //            Liotc.INSTANCE.e("BB", "VideoDuration: " + var5);
-            this.bu.WriteVideo(var1, var2, var5);
+            needStop = this.bu.WriteVideo(var1, var2, var5);
         }
 
         this.bo = true;
-        return true;
+        return needStop;
     }
 
     public boolean isRecording() {

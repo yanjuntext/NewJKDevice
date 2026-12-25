@@ -1,9 +1,7 @@
 package com.tutk.IOTC;
 
-import androidx.annotation.Keep;
-
 import java.util.ArrayList;
-@Keep
+
 public class AVAbort {
     private ArrayList<Long> mAbortTargets = new ArrayList<>();
     private boolean mAbort = false;

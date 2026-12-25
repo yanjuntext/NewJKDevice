@@ -17,12 +17,10 @@ Version     | Name             |Date           |Description
 
 package com.tutk.IOTC;
 
-import androidx.annotation.Keep;
+import com.tutk.IOTC.util.LoadLibrary;
 
 import java.util.ArrayList;
 
-import com.tutk.IOTC.util.LoadLibrary;
-@Keep
 public class AVAPIs {
 
 	public static final int	AV_SECURITY_SIMPLE            =0;
@@ -205,10 +203,10 @@ public class AVAPIs {
 	public native static int  avSendAudioData(int avIndex, byte[]data,int dataSize, byte[] pFrmInfo,int FrmInfoSize);
 
 	//Client Side
-	public static int avClientStart(int nSID, byte[] viewAcc, byte[] viewPwd, int timeout_sec, int[]pservType, int ChID) {
-		return avClientStart(nSID, new String(viewAcc), new String(viewPwd), timeout_sec, pservType, ChID);
-	}
-	@Deprecated public native static int avClientStart(int nSID, String viewAcc, String viewPwd, int timeout_sec, int[]pservType, int ChID);
+    public static int avClientStart(int nSID, byte[] viewAcc, byte[] viewPwd, int timeout_sec, int[]pservType, int ChID) {
+        return avClientStart(nSID, new String(viewAcc), new String(viewPwd), timeout_sec, pservType, ChID);
+    }
+    @Deprecated public native static int avClientStart(int nSID, String viewAcc, String viewPwd, int timeout_sec, int[]pservType, int ChID);
 	@Deprecated public native static int  avClientStart2(int nSID,String viewAcc,String viewPwd, int timeout_sec,int[]pservType,int ChID, int[] bResend);
 	public native static int  avClientStartEx(St_AVClientStartInConfig avClientInConfig, St_AVClientStartOutConfig avlientOutConfig);
 
@@ -234,8 +232,8 @@ public class AVAPIs {
 	public native static int  avServSetDelayInterval(int avIndex, int nPacketNum, int nDelayMs);
 	public native static float avResendBufUsageRate(int nAVChannelID);
 	public native static float avClientRecvBufUsageRate(int nAVChannelID);
-	@Deprecated public native static void AV_Set_Log_Path(String path, int maxSize);
-	public native static int AV_Set_Log_Attr(St_LogAttr logAttr);
+    @Deprecated public native static void AV_Set_Log_Path(String path, int maxSize);
+    public native static int AV_Set_Log_Attr(St_LogAttr logAttr);
 	public native static int avServResetBuffer(int avIndex, int eTarget, int Timeout_ms);/* eTarget: RESET_VIDEO = 0, RESET_AUDIO = 1, RESET_ALL = 2*/
 	public native static int avClientRequestTokenWithIdentity(int av_index,String identity,String identity_description,String[] token,int[] status_code, int timeout_sec);
 	public native static int avClientDeleteIdentity(int av_index, String identity, int identity_length, int[] status_code, int timeout_sec);
@@ -244,7 +242,7 @@ public class AVAPIs {
 	public native static int avClientRequestChangeServerPassword(int av_index, String account,String old_password,String new_password,String[] new_iotc_authkey,int[] new_iotc_authkey_actual_length,int timeout_sec);
 	public native static int avStatusCheck(int avIndex, St_AvStatus avStatus);
 	public native static int avEnableVSaaS(String udid, String VSaaSconfig, avVSaaSConfigChangedFn notifyConfigChanged, avVSaaSUpdateContractInfoFn updateContractInfo);
-	public native static int avServNotifyCloudRecordStream(String attr_json, int timeout_msec, AVAbort abort);
+    public native static int avServNotifyCloudRecordStream(String attr_json, int timeout_msec, AVAbort abort);
 	public native static int avSendJSONCtrlRequest(int av_index, String json_request, String[] json_response, int timeout_sec);
 	public native static int avEnableVSaaSByNebula(long device_ctx, String VSaaSconfig, avVSaaSConfigChangedFn notifyConfigChanged, avVSaaSUpdateContractInfoFn updateContractInfo);
 
@@ -282,11 +280,11 @@ public class AVAPIs {
 	}
 
 	public interface avVSaaSConfigChangedFn {
-		void on_config_changed(String config);
+        void on_config_changed(String config);
 	}
 
-	public interface avVSaaSUpdateContractInfoFn {
-		void on_update_contract(VSaaSContractInfo contract_info);
+    public interface avVSaaSUpdateContractInfoFn {
+        void on_update_contract(VSaaSContractInfo contract_info);
 	}
 
 	// check avRecvJSONCtrlRequestFn in AVServer.h for more details
@@ -294,7 +292,7 @@ public class AVAPIs {
 		int json_request(int av_index, String request_func, String json_format_args, String[] response);
 	}
 
-	static {
-		LoadLibrary.load("AVAPIs");
-	}
+    static {
+        LoadLibrary.load("AVAPIs");
+    }
 }

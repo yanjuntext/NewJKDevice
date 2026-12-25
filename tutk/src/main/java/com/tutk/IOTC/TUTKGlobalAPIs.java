@@ -1,9 +1,7 @@
 package com.tutk.IOTC;
 
-import androidx.annotation.Keep;
-
 import com.tutk.IOTC.util.LoadLibrary;
-@Keep
+
 public class TUTKGlobalAPIs {
     /** The function is performed successfully. */
     public static final int TUTK_ER_NoERROR = 0;

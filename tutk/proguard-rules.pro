@@ -6,9 +6,8 @@
 -keepattributes SourceFile, LineNumberTable
 -renamesourcefileattribute SourceFile
 
-# 保留注解、内部类与泛型签名信息
--keepattributes *Annotation*, InnerClasses, Signature
--keepattributes RuntimeVisibleAnnotations, RuntimeInvisibleAnnotations
+# 保留注解、内部类、封闭方法、异常与泛型签名信息（*Annotation* 已包含各类注解属性）
+-keepattributes *Annotation*, InnerClasses, EnclosingMethod, Signature, Exceptions
 
 # 保留 Kotlin Metadata 注解类。
 # 关键：R8 混淆时若 kotlin.Metadata 类未显式保留，会剥离所有类上的 @Metadata 注解。
@@ -28,8 +27,12 @@
 
 # ---------- TUTK 核心 API（使用方直接调用的公开类） ----------
 -keep class com.tutk.IOTC.AVAPIs { *; }
+# AVAPIs 的嵌套回调接口由 native 层按方法名回调，必须连内部类一起保留
+-keep class com.tutk.IOTC.AVAPIs$* { *; }
 -keep class com.tutk.IOTC.IOTCAPIs { *; }
 -keep class com.tutk.IOTC.RDTAPIs { *; }
+# RDTAPIs 的嵌套回调接口同理
+-keep class com.tutk.IOTC.RDTAPIs$* { *; }
 -keep class com.tutk.IOTC.TUTKGlobalAPIs { *; }
 -keep class com.tutk.IOTC.AVAbort { *; }
 -keep class com.tutk.IOTC.LocalRecording { *; }
@@ -42,12 +45,18 @@
 -keep class com.tutk.IOTC.Packet { *; }
 -keep class com.tutk.IOTC.Liotc { *; }
 -keep class com.tutk.IOTC.AudioProcess { *; }
+# AudioProcess.Decode / Encode 是公开嵌套类，需与外部类一起保留
+-keep class com.tutk.IOTC.AudioProcess$* { *; }
 -keep class com.tutk.IOTC.OnLineResultCBListener { *; }
 -keep class com.tutk.IOTC.LogLevel { *; }
+# 作为 native 方法参数/返回类型在 JNI 中访问，枚举类及字段不可混淆
+-keep class com.tutk.IOTC.TUTKRegion { *; }
+-keep class com.tutk.IOTC.RDTSendMode { *; }
 -keep class com.tutk.IOTC.Region { *; }
 -keep class com.tutk.IOTC.VSaaSContractInfo { *; }
 -keep class com.tutk.IOTC.VSaaSPullStreamAttr { *; }
--keep class com.tutk.IOTC.util.LoadLibrary { *; }
+# util 工具包（LoadLibrary / Uint8 / Uint16 / Uint32）
+-keep class com.tutk.IOTC.util.** { *; }
 
 # ---------- GIF 录制（对外 API：GifEncoder 编码器 / GifFrameBuffer 最近 N 秒缓冲） ----------
 # 二者是 com.tutk.IOTC 下的公开类，使用方直接 new + 调用（Monitor.saveRecentGif*
@@ -66,29 +75,21 @@
 -keep class com.tutk.utils.** { *; }
 
 # ---------- Kotlin 顶层函数/扩展函数类（*Kt） ----------
-# 扩展函数编译后生成独立静态类：file.kt -> FileKt、Packet.kt -> PacketKt、
-# AVIOCTRLDEFs.kt -> AVIOCTRLDEFsKt。这些函数（getUtfString2/littleInt/byteArray 等）
-# 是外部可直接调用的 API，方法名混淆后外部编译期即找不到符号，必须整类保留。
-# 注意：单类 keep（如 -keep ... Packet）不会覆盖对应的 *Kt 类。
--keep class com.tutk.IOTC.camera.FileKt { *; }
--keep class com.tutk.IOTC.PacketKt { *; }
--keep class com.tutk.IOTC.AVIOCTRLDEFsKt { *; }
--keepclassmembers class com.tutk.IOTC.camera.FileKt {
-   *;
-}
--keepclassmembers class com.tutk.IOTC.PacketKt {
-   *;
-}
--keepclassmembers class com.tutk.IOTC.AVIOCTRLDEFsKt {
-   *;
-}
+# 顶层函数/常量编译后生成独立静态类：Camera.kt -> CameraKt（IOTC_CONNECT_ING）、
+# Packet.kt -> PacketKt、AVIOCTRLDEFs.kt -> AVIOCTRLDEFsKt。
+# 单类 keep（如 -keep ... Packet）不会覆盖对应的 *Kt 类，这里统一保留包内全部 *Kt；
+# 子包（如 camera.FileKt）已由上面的 camera.** 覆盖。
+-keep class com.tutk.IOTC.*Kt { *; }
 
 # ---------- JNI 编解码/音视频类（无 @Keep 注解，必须整类保留） ----------
 -keep class com.jkapp.android.media.VideoDecoder { *; }
--keep class com.qxt.yuv420.LibyuvUtils { *; }
--keep class com.encoder.util.EncSpeex { *; }
+# 新增 AEC（libjk_aec.so）：JkAec 为静态 JNI 绑定，AecProcessor 为其 Kotlin 封装
+-keep class com.jkapp.aec.** { *; }
+-keep class com.qxt.yuv420.** { *; }
+-keep class com.encoder.util.** { *; }
 -keep class com.decoder.util.** { *; }
--keep class com.video.decode.MultiDeviceDecoder { *; }
+# 包含 Companion（System.loadLibrary("multidevicedecoder") 在 companion init 中）
+-keep class com.video.decode.** { *; }
 
 # ---------- WebRTC/AEC 桥接层 ----------
 -keep class com.tutk.webtrc.** { *; }

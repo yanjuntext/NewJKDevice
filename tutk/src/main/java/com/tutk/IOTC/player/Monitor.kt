@@ -23,6 +23,7 @@ import com.tutk.IOTC.FrameBitmapPool
 import com.tutk.IOTC.GifEncoder
 import com.tutk.IOTC.GifFrameBuffer
 import com.tutk.IOTC.Liotc
+import com.tutk.IOTC.camera.LocalRecordHelper
 import com.tutk.IOTC.camera.VideoQuality
 import com.tutk.IOTC.camera.VideoQualityTrace
 import com.tutk.IOTC.listener.*
@@ -36,6 +37,54 @@ import com.tutk.utils.PermissionUtil
 import java.io.*
 import kotlin.math.abs
 import kotlin.math.sqrt
+
+/**
+ * 放大（铺满裁剪）时的显示区域，九宫格位置。
+ * horizontal：0=左 1=中 2=右；vertical：0=上 1=中 2=下。
+ */
+enum class DisplayArea(val horizontal: Int, val vertical: Int) {
+    /**左上角*/
+    TOP_LEFT(0, 0),
+
+    /**中上*/
+    TOP_CENTER(1, 0),
+
+    /**右上角*/
+    TOP_RIGHT(2, 0),
+
+    /**左中*/
+    CENTER_LEFT(0, 1),
+
+    /**中*/
+    CENTER(1, 1),
+
+    /**右中*/
+    CENTER_RIGHT(2, 1),
+
+    /**左下角*/
+    BOTTOM_LEFT(0, 2),
+
+    /**中下*/
+    BOTTOM_CENTER(1, 2),
+
+    /**右下角*/
+    BOTTOM_RIGHT(2, 2)
+}
+
+/**画面滑动方向模式*/
+enum class ScrollMode {
+    /**仅支持横向滑动*/
+    HORIZONTAL,
+
+    /**仅支持竖直滑动*/
+    VERTICAL,
+
+    /**横向、竖直均支持*/
+    BOTH,
+
+    /**全部不支持滑动*/
+    NONE
+}
 
 /**
  * @Author: wangyj
@@ -194,6 +243,47 @@ class Monitor @JvmOverloads constructor(
     private var isFirstDefaultFull = false
 
     /**
+     * 放大（铺满裁剪）时的显示区域，默认居中。
+     * 例如 [DisplayArea.TOP_LEFT] 表示放大后优先显示画面左上角区域。
+     * 设置后若当前正处于放大/铺满状态会立即生效，否则在下次放大时生效。
+     */
+    var displayArea: DisplayArea = DisplayArea.CENTER
+        set(value) {
+            if (field == value) return
+            field = value
+            Liotc.d("Monitor", "setDisplayArea [$value]")
+            synchronized(this) {
+                if (isUserFull || isFullScreen) {
+                    _setFullScreen()
+                }
+            }
+        }
+
+    /**
+     * 画面滑动模式，默认横向、竖直均支持。
+     * 可设置为仅横向、仅竖直、全部支持、全部不支持。
+     */
+    var scrollMode: ScrollMode = ScrollMode.BOTH
+        set(value) {
+            if (field == value) return
+            field = value
+            Liotc.d("Monitor", "setScrollMode=$value")
+            if (value == ScrollMode.NONE && mPinchedMode == DRAG) {
+                mPinchedMode = NONE
+            }
+        }
+
+    /**是否允许双指手势缩放画面，默认开启；关闭后不响应双指缩放*/
+    var isZoomEnabled: Boolean = true
+        set(value) {
+            field = value
+            Liotc.d("Monitor", "setZoomEnabled=$value")
+            if (!value && mPinchedMode == ZOOM) {
+                mPinchedMode = NONE
+            }
+        }
+
+    /**
      * 用户/宿主显式选择了铺满（裁剪式全屏）。
      * 这是一份"状态位"，不再用 mRectCanvas 是否覆盖控件这种几何方式去推断，
      * 否则返回直播页时 surface 重建 + 默认比例那一帧很容易被误判成铺满，并被一直保持下去。
@@ -264,6 +354,11 @@ class Monitor @JvmOverloads constructor(
                 //双击
                 override fun onDoubleTap(e: MotionEvent): Boolean {
                     if (nScreenWidth <= 0 || nScreenHeight <= 0) return true
+                    //不支持缩放时，双击放大/还原也不生效
+                    if (!isZoomEnabled) {
+                        Liotc.d("Monitor", "onDoubleTap ignored: zoom disabled")
+                        return true
+                    }
                     //用显式状态判断当前是否铺满：铺满则归位，否则铺满
                     val isFull = isUserFull
                     Liotc.d("Monitor", "onDoubleTap isFull[$isFull] rect=$mRectCanvas")
@@ -291,20 +386,26 @@ class Monitor @JvmOverloads constructor(
         if (nScreenWidth > 0 && nScreenHeight > 0 && widthRation > 0 && heightRation > 0) {
 //            Liotc.d("Monitor", "_setFullScreen 2")
             isFullScreen = false
+            val area = displayArea
             val cHeight = nScreenWidth.toLong() * heightRation / widthRation
             if (cHeight >= nScreenHeight) {
-                //竖屏画面（或以高为基准）：铺满宽，上下裁剪并居中
+                //竖屏画面（或以高为基准）：铺满宽，上下按显示区域裁剪
+                val height = cHeight.toInt()
                 val ratio = cHeight * 1.0f / nScreenHeight
-                val space = ((cHeight - nScreenHeight) / 2).toInt()
+                val overflow = height - nScreenHeight
+                //vertical: 0=顶部 1=居中 2=底部
+                val top = -overflow * area.vertical / 2
                 mCurrentScale = ratio
-                mRectCanvas.set(0, -space, nScreenWidth, cHeight.toInt() - space)
+                mRectCanvas.set(0, top, nScreenWidth, top + height)
             } else {
-                //以宽为基准：铺满高，左右裁剪并居中
+                //以宽为基准：铺满高，左右按显示区域裁剪
                 val cWidth = (nScreenHeight.toLong() * widthRation / heightRation).toInt()
                 val ratio = cWidth * 1.0f / nScreenWidth
-                val space = (cWidth - nScreenWidth) / 2
+                val overflow = cWidth - nScreenWidth
+                //horizontal: 0=左边 1=居中 2=右边
+                val left = -overflow * area.horizontal / 2
                 mCurrentScale = ratio
-                mRectCanvas.set(-space, 0, cWidth - space, nScreenHeight)
+                mRectCanvas.set(left, 0, left + cWidth, nScreenHeight)
             }
             //铺满所需的倍数可能超过用户设置的最大倍数，这里保底，保证铺满后仍可双指缩放
             if (mCurrentScale > mCurrentMaxScale) {
@@ -347,6 +448,8 @@ class Monitor @JvmOverloads constructor(
         mBitmapWidth = 0
         mBitmapHeight = 0
         mRectCanvas.setEmpty()
+        mPinchedMode = NONE
+        mOrigDist = 0f
         vLeft = 0
         vTop = 0
         vRight = 0
@@ -817,6 +920,10 @@ class Monitor @JvmOverloads constructor(
 
     //切换分辨率的时候，停止解码视频
     private fun changeQualityStopDecoderVideo(changeing: Boolean = false) {
+        if (changeing) {
+            // 若正在录像，通知录像库丢弃切换过渡帧、从下一个关键帧继续写
+            LocalRecordHelper.notifyVideoSwitch(mAvChannel)
+        }
 //        mCamera?.changeQualityStopDecoderVideo(mAvChannel, changeing)
     }
 
@@ -853,7 +960,15 @@ class Monitor @JvmOverloads constructor(
         mAVChannelRecordStatus = null
     }
 
-    fun startRecord(file: String?, callback: OnResultCallback<RecordStatus>?) {
+    fun startRecord(file: String?, callback: OnResultCallback<RecordStatus>?): Boolean {
+        // 先判断视频编码：没拿到编码直接结束，不进入录像流程
+        val codec = mCamera?.getVideoCodec(mAvChannel) ?: -1
+        if (codec < 0) {
+            Liotc.d("Monitor", "startRecord video codec not ready avChannel=$mAvChannel, abort")
+            callback?.onResult(RecordStatus.VIDEO_CODEC_NULL)
+            return false
+        }
+
         mCamera?.startRecord(
             context,
             mAvChannel,
@@ -866,6 +981,7 @@ class Monitor @JvmOverloads constructor(
             isRecording = result == RecordStatus.RECORDING
             callback?.onResult(result)
         }
+        return true
     }
 
 
@@ -1150,15 +1266,25 @@ class Monitor @JvmOverloads constructor(
     }
 
 
+    /**当前滑动模式是否允许横向滑动*/
+    private fun canScrollHorizontally(): Boolean =
+        scrollMode == ScrollMode.BOTH || scrollMode == ScrollMode.HORIZONTAL
+
+    /**当前滑动模式是否允许竖直滑动*/
+    private fun canScrollVertically(): Boolean =
+        scrollMode == ScrollMode.BOTH || scrollMode == ScrollMode.VERTICAL
+
     /**
-     * 画面是否已放大（即可以拖动）。
+     * 画面是否已放大且当前滑动模式允许拖动。
      * 用显示区域与原始区域的尺寸比较，避免依赖可能被夹取过的 mCurrentScale。
      */
     private fun isVideoCanMove(): Boolean {
         val originWidth = vRight - vLeft
         val originHeight = vBottom - vTop
         if (originWidth <= 0 || originHeight <= 0) return false
-        return mRectCanvas.width() > originWidth || mRectCanvas.height() > originHeight
+        val canMoveH = canScrollHorizontally() && mRectCanvas.width() > originWidth
+        val canMoveV = canScrollVertically() && mRectCanvas.height() > originHeight
+        return canMoveH || canMoveV
     }
 
     /**
@@ -1179,7 +1305,7 @@ class Monitor @JvmOverloads constructor(
         when (evt.action and MotionEvent.ACTION_MASK) {
             MotionEvent.ACTION_DOWN -> {
                 mDownTime = System.currentTimeMillis()
-                //画面已放大时自己处理滑动并独占手势，未放大时交给父布局
+                //画面已放大且允许滑动时自己处理滑动并独占手势，否则交给父布局
                 val canMove = isVideoCanMove()
                 mPinchedMode = if (canMove) DRAG else NONE
                 disallowParentIntercept(canMove)
@@ -1189,20 +1315,22 @@ class Monitor @JvmOverloads constructor(
             }
 
             MotionEvent.ACTION_POINTER_DOWN -> {
-                val dist = spacing(evt)
-                if (dist > mTouchSlop) {
-                    mPinchedMode = ZOOM
-                    mOrigDist = dist
-                    //双指缩放由画面处理，父布局不拦截
-                    disallowParentIntercept(true)
+                if (isZoomEnabled) {
+                    val dist = spacing(evt)
+                    if (dist > mTouchSlop) {
+                        mPinchedMode = ZOOM
+                        mOrigDist = dist
+                        //双指缩放由画面处理，父布局不拦截
+                        disallowParentIntercept(true)
+                    }
                 }
             }
 
             MotionEvent.ACTION_MOVE -> {
                 //注意：这里不要 return，否则会跳过 mGestureDetector，导致双击/单击/onFling 丢失事件
-                if (mPinchedMode == ZOOM) {
+                if (mPinchedMode == ZOOM && isZoomEnabled) {
                     scaleVideo(evt)
-                } else if (mPinchedMode == DRAG) {
+                } else if (mPinchedMode == DRAG && scrollMode != ScrollMode.NONE) {
                     moveVideo(evt)
                 }
             }
@@ -1271,13 +1399,19 @@ class Monitor @JvmOverloads constructor(
 
     /**滑动视频，返回 true 表示本事件已被消费*/
     private fun moveVideo(event: MotionEvent): Boolean {
+        if (scrollMode == ScrollMode.NONE) {
+            return true
+        }
         if (System.currentTimeMillis() - mLastZoomTime < 33) {
             return true
         }
         mCurrentPoint.set(event.x, event.y)
 
-        val offsetX = (mCurrentPoint.x - mStartPoint.x).toInt()
-        val offsetY = (mCurrentPoint.y - mStartPoint.y).toInt()
+        var offsetX = (mCurrentPoint.x - mStartPoint.x).toInt()
+        var offsetY = (mCurrentPoint.y - mStartPoint.y).toInt()
+        //按滑动模式屏蔽不支持的方向
+        if (!canScrollHorizontally()) offsetX = 0
+        if (!canScrollVertically()) offsetY = 0
 
         mStartPoint.set(mCurrentPoint.x, mCurrentPoint.y)
 
@@ -1300,6 +1434,9 @@ class Monitor @JvmOverloads constructor(
 
     /**缩放视频*/
     private fun scaleVideo(event: MotionEvent): Boolean {
+        if (!isZoomEnabled) {
+            return true
+        }
         Liotc.d("Monitor", "scaleVideo 1 [${event.pointerCount}]")
         if (System.currentTimeMillis() - mLastZoomTime < 33 || event.pointerCount == 1) {
             return true

@@ -1,8 +1,5 @@
 package com.tutk.IOTC;
 
-import androidx.annotation.Keep;
-
-@Keep
 public class st_ConnectOption
 {
 	public int IsParallel;
